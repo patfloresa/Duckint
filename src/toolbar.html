@@ -30,6 +30,8 @@
     background: var(--tab); border-radius: 8px 8px 0 0; cursor: default; }
   .tab.active { background: var(--tab-active); }
   .tab.pinned { flex: 0 0 auto; min-width: 0; }
+  .tab.dragging { position: relative; z-index: 2; opacity: .9; box-shadow: 0 2px 8px rgba(0,0,0,.25); pointer-events: none; }
+  body.tabdrag, body.tabdrag * { cursor: grabbing !important; }
   .fav { width: 16px; height: 16px; flex: none; border-radius: 3px; object-fit: contain; }
   .fav.l { display: inline-grid; place-items: center; font-size: 10px; font-weight: 600; background: var(--tab); color: var(--muted); }
   .tab.suspended .fav { opacity: .6; }
@@ -168,13 +170,51 @@
   darkMq.addEventListener('change', applyAccent);
 
   // ---------- render ----------
+  // ---------- arrastrar pestañas para reordenarlas ----------
+  // Se mueve el elemento en el DOM al cruzar la mitad de su vecina; al soltar se avisa la posición final.
+  let drag = null, pendingRender = false;
+  function startTabDrag(e, id) {
+    drag = { id, node: e.currentTarget, startX: e.clientX, active: false };
+  }
+  document.addEventListener('mousemove', (e) => {
+    if (!drag) return;
+    if (!drag.node.isConnected) drag.node = document.getElementById('tab-' + drag.id); // la barra se redibujó al seleccionar
+    if (!drag.node) { drag = null; return; }
+    if (!drag.active) {
+      if (Math.abs(e.clientX - drag.startX) < 6) return; // umbral: un clic no es arrastre
+      drag.active = true;
+      drag.node.classList.add('dragging');
+      document.body.classList.add('tabdrag');
+    }
+    const box = $('tabs');
+    const tabs = [...box.querySelectorAll('.tab')];
+    const i = tabs.indexOf(drag.node);
+    const prev = tabs[i - 1], next = tabs[i + 1];
+    const mid = (n) => { const r = n.getBoundingClientRect(); return r.left + r.width / 2; };
+    if (next && e.clientX > mid(next)) box.insertBefore(next, drag.node);
+    else if (prev && e.clientX < mid(prev)) box.insertBefore(drag.node, prev);
+  });
+  document.addEventListener('mouseup', () => {
+    if (!drag) return;
+    const d = drag; drag = null;
+    document.body.classList.remove('tabdrag');
+    if (d.active) {
+      d.node.classList.remove('dragging');
+      const to = [...$('tabs').querySelectorAll('.tab')].indexOf(d.node);
+      send({ t: 'move-tab', id: d.id, to });
+    }
+    if (pendingRender) { pendingRender = false; render(); }
+  });
+
   function render() {
+    if (drag && drag.active) { pendingRender = true; return; } // no rehacer la barra en pleno arrastre
     applyAccent();
     $('tabs').replaceChildren(...S.tabs.map((t) => el('div', {
+      id: 'tab-' + t.id,
       class: 'tab' + (t.active ? ' active' : '') + (t.pinned ? ' pinned' : '') + (t.suspended ? ' suspended' : ''),
       title: (t.title || t.url) + (t.suspended ? '\n(suspendida: libera RAM, se recarga al abrirla)' : '') + '\nClic derecho: ' + (t.pinned ? 'soltar' : 'fijar (nunca se suspende)'),
       on: {
-        mousedown: (e) => { if (e.button === 1) { e.preventDefault(); send({ t: 'close-tab', id: t.id }); } else if (e.button === 0) send({ t: 'select-tab', id: t.id }); },
+        mousedown: (e) => { if (e.button === 1) { e.preventDefault(); send({ t: 'close-tab', id: t.id }); } else if (e.button === 0 && !e.target.closest('.x')) { send({ t: 'select-tab', id: t.id }); startTabDrag(e, t.id); } },
         contextmenu: (e) => { e.preventDefault(); send({ t: 'pin-tab', id: t.id }); },
       },
     },

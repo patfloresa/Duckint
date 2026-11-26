@@ -21,7 +21,7 @@ Estado al 2026-11-25 y lo que queda por hacer.
 
 1. **Probar a mano** el arrastre de la ventana, la redimensión por el borde superior y el maximizado con varias pantallas. Las pruebas automáticas fueron por CDP y no cubren el mouse real.
 2. **Buscar en la página (Ctrl+F)** y **zoom (Ctrl + / Ctrl −)**.
-3. **Reordenar pestañas** arrastrándolas, y abrir enlaces en segundo plano con clic medio.
+3. **Abrir enlaces en segundo plano** con clic medio (reordenar pestañas arrastrándolas ya está hecho).
 4. **"Nunca guardar para este sitio"** de forma persistente. Hoy × solo descarta durante la sesión.
 5. **Ventana privada**: una vista con `with_incognito(true)`, sin historial ni sesión.
 6. **Navegador predeterminado**: ícono (pato, `assets/duckint.ico`) y accesos directos ya hechos; falta la opción de navegador predeterminado (registro de `http/https`).

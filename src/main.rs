@@ -866,6 +866,19 @@ impl App {
                     self.activate(i);
                 }
             }
+            "move-tab" => {
+                if let Some(from) = self.tab_idx(id) {
+                    let to = (v["to"].as_u64().unwrap_or(0) as usize).min(self.tabs.len() - 1);
+                    if from != to {
+                        let active_id = self.active_id();
+                        let tab = self.tabs.remove(from);
+                        self.tabs.insert(to, tab);
+                        self.active = self.tab_idx(active_id).unwrap_or(0);
+                        self.save_session();
+                    }
+                    self.render();
+                }
+            }
             "pin-tab" => {
                 if let Some(i) = self.tab_idx(id) {
                     self.tabs[i].pinned = !self.tabs[i].pinned;
