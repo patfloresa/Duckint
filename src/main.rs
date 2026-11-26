@@ -756,15 +756,24 @@ impl App {
         }
         match v["t"].as_str().unwrap_or("") {
             "field" => {
-                // Bóveda bloqueada: la clave maestra se pide al hacer clic en el usuario o la contraseña.
-                if v["click"].as_bool() == Some(true)
-                    && is_active
-                    && self.vault.exists()
-                    && !self.vault.is_unlocked()
-                    && !self.dismissed.contains(&origin)
-                    && self.popup.kind.is_none()
-                {
+                // Clic en el usuario o la contraseña: con la bóveda bloqueada pide la clave maestra; desbloqueada,
+                // ofrece rellenar si hay cuentas del sitio. Es un clic explícito, así que vale aunque se haya
+                // cerrado la burbuja antes en este sitio.
+                if v["click"].as_bool() != Some(true) || !is_active || !self.vault.exists() {
+                    return;
+                }
+                if matches!(self.popup.kind, Some(PopKind::Fill)) {
+                    self.popup.field = self.fields.get(&tab).copied();
+                    self.place_popup();
+                    return;
+                }
+                if self.popup.kind.is_some() {
+                    return;
+                }
+                if !self.vault.is_unlocked() {
                     self.login_popup(true);
+                } else if !self.creds_for(&origin).is_empty() {
+                    self.login_popup(false);
                 }
             }
             "state" => {
@@ -792,25 +801,15 @@ impl App {
                 }
             }
             "login-form" => {
-                // Burbuja automática: solo si hay bóveda, en la pestaña activa y sin descartar este sitio.
-                if !is_active || !self.vault.exists() || self.dismissed.contains(&origin) {
+                // La burbuja ya no sale sola al cargar: aparece al hacer clic en un campo ("field").
+                // Solo queda el segundo paso de un login en dos pasos: completa la contraseña de la cuenta elegida.
+                if !is_active || !self.vault.is_unlocked() || v["step"].as_str() != Some("password") {
                     return;
                 }
-                // Segundo paso de un login en dos pasos: completa la contraseña de la cuenta elegida.
-                if v["step"].as_str() == Some("password") && self.vault.is_unlocked() {
-                    if let Some((t, o, u)) = self.last_fill.clone() {
-                        if t == tab && o == origin && self.vault.get(&o, &u).is_some() {
-                            self.fill(&u);
-                            return;
-                        }
+                if let Some((t, o, u)) = self.last_fill.clone() {
+                    if t == tab && o == origin && self.vault.get(&o, &u).is_some() {
+                        self.fill(&u);
                     }
-                }
-                if self.popup.kind.is_some() {
-                    return;
-                }
-                // Bloqueada: no se pide la clave al entrar; espera el clic en un campo ("field").
-                if self.vault.is_unlocked() && !self.creds_for(&origin).is_empty() {
-                    self.login_popup(false);
                 }
             }
             "key" => match v["k"].as_str().unwrap_or("") {
