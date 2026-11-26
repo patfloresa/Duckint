@@ -1,0 +1,1599 @@
+﻿// Navegador liviano sobre WebView2.
+// - Un solo motor (perfil compartido) para todas las pestañas.
+// - Pestañas inactivas: ocultas + memoria "baja"; tras N minutos se destruye su vista (libera el renderer).
+// - Bóveda de contraseñas propia (vault.rs) con burbuja de login, historial (history.rs),
+//   descargas propias (downloads.rs), marcadores/sesión/configuración (store.rs).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod downloads;
+mod favicons;
+mod history;
+mod import;
+mod store;
+mod vault;
+
+use downloads::{DlEvent, Download};
+use history::History;
+use serde_json::{json, Value};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+use store::{Bookmark, Session, SessionTab, Settings};
+use tao::event::{Event, StartCause, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::platform::windows::WindowBuilderExtWindows;
+use tao::window::{Window, WindowBuilder};
+use vault::Vault;
+use wry::dpi::{LogicalPosition, LogicalSize};
+use wry::{
+    MemoryUsageLevel, NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder,
+    WebViewBuilderExtWindows, WebViewExtWindows,
+};
+use zeroize::Zeroizing;
+
+const TOOLBAR_H: f64 = 102.0;
+const POPUP_Y: f64 = 74.0;
+const POPUP_W: f64 = 360.0;
+const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(30);
+/// Con menos RAM libre que esto en Windows, las pestañas de fondo se suspenden tras 1 minuto.
+const LOW_MEMORY_MB: u64 = 1500;
+const LOW_MEMORY_SUSPEND: Duration = Duration::from_secs(60);
+const NEW_TAB: &str = "about:blank";
+const TOOLBAR_HTML: &str = include_str!("toolbar.html");
+const POPUP_HTML: &str = include_str!("popup.html");
+const CONTENT_JS: &str = include_str!("content.js");
+
+enum UserEvent {
+    Ui(String),
+    Content { tab: u64, src: String, body: String },
+    PageLoad { tab: u64, url: String, finished: bool },
+    Title { tab: u64, title: String },
+    OpenTab(String),
+    Dl(u64, DlEvent),
+    Favicon { tab: u64, url: String, png: Vec<u8> },
+    /// Íconos leídos de Brave en segundo plano: encontrados y hosts buscados.
+    BraveIcons { found: HashMap<String, Vec<u8>>, tried: HashSet<String> },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PopKind {
+    Suggest,
+    Fill,
+    Save,
+    Download,
+    Menu,
+}
+
+struct Tab {
+    id: u64,
+    url: String,
+    title: String,
+    pinned: bool,
+    loading: bool,
+    view: Option<WebView>,
+    last_active: Instant,
+    /// Estado guardado al pasar a segundo plano, para volver al mismo punto tras suspenderla.
+    scroll_y: f64,
+    media_t: f64,
+    restore: bool,
+}
+
+impl Tab {
+    /// URL actual: la de la vista viva (incluye cambios por pushState de apps como YouTube) o la guardada.
+    fn live_url(&self) -> String {
+        self.view
+            .as_ref()
+            .and_then(|v| v.url().ok())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| self.url.clone())
+    }
+
+    fn new(id: u64, url: &str, title: &str, pinned: bool) -> Self {
+        Self {
+            id,
+            url: url.to_string(),
+            title: title.to_string(),
+            pinned,
+            loading: false,
+            view: None,
+            last_active: Instant::now(),
+            scroll_y: 0.0,
+            media_t: 0.0,
+            restore: false,
+        }
+    }
+}
+
+struct Pending {
+    tab: u64,
+    origin: String,
+    username: Zeroizing<String>,
+    password: Zeroizing<String>,
+}
+
+struct Paths {
+    bookmarks: std::path::PathBuf,
+    session: std::path::PathBuf,
+    downloads: std::path::PathBuf,
+    settings: std::path::PathBuf,
+}
+
+struct Popup {
+    /// Campo de login de la página (x, y, ancho, alto en la vista): la burbuja de rellenar va pegada a él.
+    field: Option<(f64, f64, f64, f64)>,
+    /// Centrada en la ventana (cuando pide la contraseña maestra).
+    center: bool,
+    kind: Option<PopKind>,
+    x: f64,
+    w: f64,
+    h: f64,
+    focus: bool,
+}
+
+// Orden de campos = orden de destrucción: primero las vistas web, al final la ventana.
+struct App {
+    tabs: Vec<Tab>,
+    popup_view: WebView,
+    toolbar: WebView,
+    ctx: WebContext,
+    active: usize,
+    next_id: u64,
+    next_tick: Instant,
+    panel: bool,
+    popup: Popup,
+    pending: Option<Pending>,
+    dismissed: HashSet<String>,
+    /// Último relleno (pestaña, origen, usuario): en logins de dos pasos la contraseña se completa sola.
+    last_fill: Option<(u64, String, String)>,
+    /// Último campo de login informado por cada pestaña.
+    fields: HashMap<u64, (f64, f64, f64, f64)>,
+    bookmarks: Vec<Bookmark>,
+    history: History,
+    favicons: favicons::Favicons,
+    downloads: Vec<Download>,
+    dl_tab: HashMap<u64, u64>,
+    dl_hook: downloads::Hook,
+    dl_ui_at: Instant,
+    settings: Settings,
+    vault: Vault,
+    paths: Paths,
+    proxy: EventLoopProxy<UserEvent>,
+    quit: bool,
+    maximized: bool,
+    window: Window,
+}
+
+fn main() {
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    // NAVEGADOR_HOME: perfil aparte (pruebas o un segundo perfil) sin tocar los datos normales.
+    let home = std::env::var_os("NAVEGADOR_HOME").map(std::path::PathBuf::from);
+    let local = match &home {
+        Some(h) => h.join("local"),
+        None => dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("Navegador"),
+    };
+    let roaming = match &home {
+        Some(h) => h.join("roaming"),
+        None => dirs::config_dir().unwrap_or_else(|| local.clone()).join("Navegador"),
+    };
+    let paths = Paths {
+        bookmarks: roaming.join("bookmarks.json"),
+        session: roaming.join("session.json"),
+        downloads: roaming.join("downloads.json"),
+        settings: roaming.join("settings.json"),
+    };
+    let settings: Settings = store::load(&paths.settings);
+
+    let window = WindowBuilder::new()
+        .with_title("Duckint")
+        .with_window_icon(tao::platform::windows::IconExtWindows::from_resource(1, None).ok())
+        .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 820.0))
+        .with_min_inner_size(tao::dpi::LogicalSize::new(560.0, 380.0))
+        // Sin barra de título de Windows: la zona de pestañas hace de barra (arrastrar, doble clic, botones).
+        .with_decorations(false)
+        .with_undecorated_shadow(true)
+        .build(&event_loop)
+        .expect("no se pudo crear la ventana");
+    window.set_theme(tao_theme(&settings.theme));
+    round_window(&window);
+
+    // Perfil de WebView2 (cookies = sesiones iniciadas, caché). Las contraseñas NO van aquí.
+    let mut ctx = WebContext::new(Some(local.join("perfil")));
+    let (w, _) = logical_size(&window);
+    let p = proxy.clone();
+    let toolbar = WebViewBuilder::new_with_web_context(&mut ctx)
+        .with_html(TOOLBAR_HTML)
+        .with_bounds(rect(0.0, 0.0, w, TOOLBAR_H))
+        .with_theme(wry_theme(&settings.theme))
+        .with_devtools(cfg!(debug_assertions))
+        .with_ipc_handler(move |req| {
+            let _ = p.send_event(UserEvent::Ui(req.into_body()));
+        })
+        .build_as_child(&window)
+        .expect("no se pudo crear la barra (¿está instalado WebView2?)");
+    let p = proxy.clone();
+    let popup_view = WebViewBuilder::new_with_web_context(&mut ctx)
+        .with_html(POPUP_HTML)
+        .with_bounds(rect(0.0, POPUP_Y, POPUP_W, 120.0))
+        .with_visible(false)
+        .with_theme(wry_theme(&settings.theme))
+        .with_devtools(cfg!(debug_assertions))
+        .with_ipc_handler(move |req| {
+            let _ = p.send_event(UserEvent::Ui(req.into_body()));
+        })
+        .build_as_child(&window)
+        .expect("no se pudo crear la burbuja");
+
+    let mut dl_list: Vec<Download> = store::load(&paths.downloads);
+    for d in dl_list.iter_mut().filter(|d| d.state == "progress" || d.state == "paused") {
+        d.state = "failed".into(); // quedó a medias en una ejecución anterior
+    }
+    let first_dl = dl_list.iter().map(|d| d.id).max().unwrap_or(0) + 1;
+    let session: Session = store::load(&paths.session);
+    let mut app = App {
+        tabs: Vec::new(),
+        popup_view,
+        toolbar,
+        ctx,
+        active: 0,
+        next_id: 1,
+        next_tick: Instant::now() + HOUSEKEEPING_EVERY,
+        panel: false,
+        popup: Popup { field: None, center: false, kind: None, x: 0.0, w: POPUP_W, h: 120.0, focus: false },
+        pending: None,
+        dismissed: HashSet::new(),
+        last_fill: None,
+        fields: HashMap::new(),
+        bookmarks: store::load(&paths.bookmarks),
+        history: History::load(roaming.join("history.json")),
+        favicons: favicons::Favicons::load(roaming.join("favicons.json")),
+        downloads: dl_list,
+        dl_tab: HashMap::new(),
+        dl_hook: downloads::Hook {
+            ops: Rc::new(RefCell::new(HashMap::new())),
+            counter: Rc::new(Cell::new(first_dl)),
+            dir: dirs::download_dir().unwrap_or_else(|| local.join("Descargas")),
+        },
+        dl_ui_at: Instant::now(),
+        settings,
+        vault: Vault::new(roaming.join("vault.bin")),
+        paths,
+        proxy,
+        quit: false,
+        maximized: false,
+        window,
+    };
+    for st in &session.tabs {
+        let id = app.alloc_id();
+        app.tabs.push(Tab::new(id, &st.url, &st.title, st.pinned));
+    }
+    if app.tabs.is_empty() {
+        let id = app.alloc_id();
+        app.tabs.push(Tab::new(id, NEW_TAB, "", false));
+    }
+    // Solo se crea la vista de la pestaña activa; el resto queda suspendida hasta abrirla.
+    app.apply_theme(); // fondo oscuro/claro de la ventana desde el arranque
+    // Marcadores y pestañas sin ícono: se buscan en Brave en un hilo aparte (no frena el arranque).
+    let missing: HashSet<String> = app
+        .bookmarks
+        .iter()
+        .map(|b| b.url.as_str())
+        .chain(app.tabs.iter().map(|t| t.url.as_str()))
+        .filter(|u| !app.favicons.has(u))
+        .filter_map(favicons::key)
+        .collect();
+    if !missing.is_empty() {
+        let p = app.proxy.clone();
+        std::thread::spawn(move || {
+            let found = import::Brave::locate().and_then(|b| b.favicons(&missing)).unwrap_or_default();
+            let _ = p.send_event(UserEvent::BraveIcons { found, tried: missing });
+        });
+    }
+    let first = session.active.min(app.tabs.len() - 1);
+    app.active = first;
+    app.activate(first);
+
+    event_loop.run(move |event, _, control_flow| {
+        let mut exit = false;
+        match event {
+            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => app.housekeeping(),
+            Event::WindowEvent { event: WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }, .. } => {
+                app.layout()
+            }
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => app.quit = true,
+            Event::UserEvent(ev) => app.handle(ev),
+            _ => {}
+        }
+        if app.quit {
+            app.save_session();
+            app.history.flush();
+            app.favicons.flush();
+            app.save_downloads();
+            app.vault.lock();
+            exit = true;
+        }
+        *control_flow = if exit { ControlFlow::Exit } else { ControlFlow::WaitUntil(app.next_tick) };
+    });
+}
+
+impl App {
+    fn alloc_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id - 1
+    }
+
+    fn tab_idx(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    fn active_id(&self) -> u64 {
+        self.tabs.get(self.active).map(|t| t.id).unwrap_or(0)
+    }
+
+    fn active_view(&self) -> Option<&WebView> {
+        self.tabs.get(self.active).and_then(|t| t.view.as_ref())
+    }
+
+    fn current_url(&self) -> String {
+        let Some(tab) = self.tabs.get(self.active) else { return String::new() };
+        tab.view
+            .as_ref()
+            .and_then(|v| v.url().ok())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| tab.url.clone())
+    }
+
+    fn content_rect(&self) -> Rect {
+        let (w, h) = logical_size(&self.window);
+        rect(0.0, TOOLBAR_H, w, h - TOOLBAR_H)
+    }
+
+    fn layout(&mut self) {
+        let (w, h) = logical_size(&self.window);
+        let max = self.window.is_maximized();
+        if max != self.maximized {
+            self.maximized = max;
+            self.render(); // ícono de maximizar/restaurar
+        }
+        let _ = self.toolbar.set_bounds(rect(0.0, 0.0, w, if self.panel { h } else { TOOLBAR_H }));
+        if let Some(v) = self.active_view() {
+            let _ = v.set_bounds(self.content_rect());
+            let _ = v.set_visible(!self.panel);
+        }
+        if matches!(self.popup.kind, Some(k) if k != PopKind::Suggest) && !self.popup.center {
+            self.popup.x = (w - POPUP_W - 8.0).max(0.0);
+        }
+        self.place_popup();
+    }
+
+    // ---------- burbuja (popup) ----------
+
+    /// Muestra la burbuja: primero manda el contenido; se hace visible cuando informa su alto (pop-size).
+    fn show_popup(&mut self, kind: PopKind, state: Value, focus: bool, anchor: Option<(f64, f64)>) {
+        if self.panel {
+            return;
+        }
+        let (w, _) = logical_size(&self.window);
+        let (x, pw) = anchor.unwrap_or(((w - POPUP_W - 8.0).max(0.0), POPUP_W));
+        self.popup.kind = Some(kind);
+        self.popup.x = x;
+        self.popup.w = pw;
+        // Si pide la contraseña maestra: al centro y con el foco, lista para escribir.
+        let asks_master = state["mode"] == "unlock" || (state["mode"] == "save" && state["vault"] != "unlocked");
+        self.popup.center = asks_master;
+        self.popup.field = None;
+        self.popup.focus = focus || asks_master;
+        self.popup_call(&format!("pop.show({state})"));
+    }
+
+    fn place_popup(&self) {
+        if self.popup.kind.is_none() {
+            return;
+        }
+        let (x, y) = if self.popup.center {
+            let (w, h) = logical_size(&self.window);
+            (((w - self.popup.w) / 2.0).max(0.0), ((h - self.popup.h) / 2.0).max(POPUP_Y))
+        } else if let Some((fx, fy, _fw, fh)) = self.popup.field {
+            // Debajo del campo; si no cabe, encima. Siempre dentro de la ventana.
+            let (w, h) = logical_size(&self.window);
+            let below = TOOLBAR_H + fy + fh + 6.0;
+            let y = if below + self.popup.h <= h { below } else { (TOOLBAR_H + fy - self.popup.h - 6.0).max(TOOLBAR_H) };
+            (fx.clamp(8.0, (w - self.popup.w - 8.0).max(8.0)), y)
+        } else {
+            (self.popup.x, POPUP_Y)
+        };
+        let _ = self.popup_view.set_bounds(rect(x, y, self.popup.w, self.popup.h));
+        let s = self.window.scale_factor();
+        round_view(&self.popup_view, self.popup.w * s, self.popup.h * s, 10.0 * s);
+    }
+
+    fn popup_sized(&mut self, h: f64) {
+        if self.popup.kind.is_none() || self.panel {
+            return;
+        }
+        self.popup.h = h.clamp(30.0, 560.0);
+        self.place_popup();
+        let _ = self.popup_view.set_visible(true);
+        raise(&self.popup_view); // las pestañas nuevas quedan encima; la burbuja vuelve al frente
+        if self.popup.focus {
+            let _ = self.popup_view.focus();
+            self.popup_call("pop.focusInput()"); // el foco nativo llega después del focus() de la página
+        }
+    }
+
+    fn hide_popup(&mut self) {
+        if self.popup.kind.take().is_some() {
+            let _ = self.popup_view.set_visible(false);
+        }
+    }
+
+    fn popup_call(&self, js: &str) {
+        let _ = self.popup_view.evaluate_script(&format!("window.pop && {js}"));
+    }
+
+    fn pop_result(&self, r: &Result<(), String>) {
+        let payload = json!({ "ok": r.is_ok(), "error": r.as_ref().err() });
+        self.popup_call(&format!("pop.result({payload})"));
+    }
+
+    /// 🔑 o página de login detectada: ofrece rellenar, o desbloquear/crear la bóveda.
+    fn login_popup(&mut self, focus: bool) {
+        let origin = origin_of(&self.current_url());
+        let state = if !self.vault.exists() {
+            json!({ "mode": "unlock", "create": true, "after": "fill", "origin": origin })
+        } else if !self.vault.is_unlocked() {
+            json!({ "mode": "unlock", "create": false, "after": "fill", "origin": origin })
+        } else {
+            json!({ "mode": "fill", "origin": origin, "creds": self.creds_for(&origin) })
+        };
+        let is_fill = state["mode"] == "fill";
+        self.show_popup(PopKind::Fill, state, focus, None);
+        if is_fill {
+            self.popup.field = self.fields.get(&self.active_id()).copied();
+        }
+    }
+
+    fn creds_for(&self, origin: &str) -> Vec<String> {
+        if !self.vault.is_unlocked() {
+            return Vec::new();
+        }
+        self.vault.find(origin).iter().map(|c| c.username.clone()).collect()
+    }
+
+    fn after_unlock(&mut self, after: &str) {
+        match after {
+            "passwords" => {
+                self.hide_popup();
+                self.ui_call("ui.openPanel('passwords')");
+            }
+            "fill" => {
+                let creds = self.creds_for(&origin_of(&self.current_url()));
+                if creds.len() == 1 {
+                    self.fill(&creds[0]);
+                    self.hide_popup();
+                } else {
+                    self.login_popup(false);
+                }
+            }
+            _ => self.hide_popup(),
+        }
+    }
+
+    // ---------- pestañas ----------
+
+    fn build_view(&mut self, id: u64, url: &str) -> Option<WebView> {
+        let bounds = self.content_rect();
+        let bg = self.bg_color();
+        let (p1, p2, p3, p4) = (self.proxy.clone(), self.proxy.clone(), self.proxy.clone(), self.proxy.clone());
+        let view = WebViewBuilder::new_with_web_context(&mut self.ctx)
+            .with_url(url)
+            .with_bounds(bounds)
+            .with_visible(false)
+            .with_devtools(true)
+            .with_theme(wry_theme(&self.settings.theme))
+            .with_background_color(bg)
+            .with_initialization_script(CONTENT_JS)
+            .with_ipc_handler(move |req| {
+                // El origen lo entrega WebView2 (Source del mensaje); la página no lo puede falsificar.
+                let src = req.uri().to_string();
+                let _ = p1.send_event(UserEvent::Content { tab: id, src, body: req.into_body() });
+            })
+            .with_on_page_load_handler(move |ev, url| {
+                let _ = p2.send_event(UserEvent::PageLoad { tab: id, url, finished: matches!(ev, PageLoadEvent::Finished) });
+            })
+            .with_document_title_changed_handler(move |title| {
+                let _ = p3.send_event(UserEvent::Title { tab: id, title });
+            })
+            .with_new_window_req_handler(move |url, features| {
+                // Ventanas con tamaño (popups de login OAuth) se permiten para no romper window.opener;
+                // el resto (target=_blank) se abre como pestaña.
+                if features.size.is_some() {
+                    NewWindowResponse::Allow
+                } else {
+                    let _ = p4.send_event(UserEvent::OpenTab(url));
+                    NewWindowResponse::Deny
+                }
+            })
+            .build_as_child(&self.window)
+            .ok()?;
+        downloads::hook(&view.webview(), &self.dl_hook, self.proxy.clone(), id, |tab, e| UserEvent::Dl(tab, e));
+        favicons::hook(&view.webview(), self.proxy.clone(), id, |tab, url, png| UserEvent::Favicon { tab, url, png });
+        Some(view)
+    }
+
+    fn activate(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        // La vista anterior se oculta DESPUÉS de mostrar la nueva: si no, por un instante
+        // se ve el fondo de la ventana (destello).
+        let prev = (idx != self.active).then_some(self.active);
+        if prev.is_some() && self.popup.kind != Some(PopKind::Download) {
+            self.hide_popup();
+        }
+        self.active = idx;
+        if self.tabs[idx].view.is_none() {
+            let (id, url) = (self.tabs[idx].id, self.tabs[idx].url.clone());
+            let view = self.build_view(id, &url);
+            self.tabs[idx].view = view;
+        }
+        let bounds = self.content_rect();
+        let tab = &mut self.tabs[idx];
+        tab.last_active = Instant::now();
+        if let Some(v) = &tab.view {
+            let _ = v.set_memory_usage_level(MemoryUsageLevel::Normal);
+            let _ = v.set_bounds(bounds);
+            let _ = v.set_visible(!self.panel);
+            if !self.panel {
+                let _ = v.focus();
+            }
+        }
+        if let Some(old) = prev.and_then(|p| self.tabs.get_mut(p)) {
+            old.last_active = Instant::now();
+            if let Some(v) = &old.view {
+                let _ = v.set_visible(false);
+                let _ = v.set_memory_usage_level(MemoryUsageLevel::Low);
+            }
+        }
+        if self.popup.kind.is_some() {
+            raise(&self.popup_view);
+        }
+        self.update_title();
+        self.render();
+        self.save_session();
+    }
+
+    fn new_tab(&mut self, url: &str) {
+        let id = self.alloc_id();
+        let pos = (self.active + 1).min(self.tabs.len());
+        self.tabs.insert(pos, Tab::new(id, url, "", false)); // pos > active: el índice activo no se desplaza
+        self.activate(pos);
+        if url == NEW_TAB {
+            self.focus_address();
+        }
+    }
+
+    fn close_tab(&mut self, id: u64) {
+        let Some(idx) = self.tab_idx(id) else { return };
+        let was_active = idx == self.active;
+        self.tabs.remove(idx); // destruye su WebView y libera su memoria
+        if self.pending.as_ref().is_some_and(|p| p.tab == id) {
+            self.pending = None;
+            if self.popup.kind == Some(PopKind::Save) {
+                self.hide_popup();
+            }
+        }
+        if self.tabs.is_empty() {
+            self.active = 0;
+            self.new_tab(NEW_TAB);
+            return;
+        }
+        if was_active {
+            let n = idx.min(self.tabs.len() - 1);
+            self.active = n;
+            self.activate(n);
+        } else {
+            if idx < self.active {
+                self.active -= 1;
+            }
+            self.render();
+            self.save_session();
+        }
+    }
+
+    fn navigate(&mut self, input: &str) {
+        let url = normalize(input, self.settings.search_template());
+        if self.popup.kind == Some(PopKind::Suggest) {
+            self.hide_popup();
+        }
+        let idx = self.active;
+        self.tabs[idx].url = url.clone();
+        match &self.tabs[idx].view {
+            Some(v) => {
+                let _ = v.load_url(&url);
+                let _ = v.focus();
+            }
+            None => self.activate(idx),
+        }
+    }
+
+    fn focus_address(&self) {
+        let _ = self.toolbar.focus();
+        self.ui_call("ui.focusAddress()");
+    }
+
+    fn eval_active(&self, js: &str) {
+        if let Some(v) = self.active_view() {
+            let _ = v.evaluate_script(js);
+        }
+    }
+
+    // ---------- eventos ----------
+
+    fn handle(&mut self, ev: UserEvent) {
+        match ev {
+            UserEvent::Ui(body) => self.on_ui(body),
+            UserEvent::Content { tab, src, body } => self.on_content(tab, src, body),
+            UserEvent::PageLoad { tab, url, finished } => {
+                if !finished {
+                    self.fields.remove(&tab); // página nueva: el campo anterior ya no existe
+                }
+                let Some(i) = self.tab_idx(tab) else { return };
+                let t = &mut self.tabs[i];
+                t.url = url.clone();
+                t.loading = !finished;
+                if finished && t.restore {
+                    // Volvió de suspensión: mismo scroll y mismo minuto del video.
+                    t.restore = false;
+                    if let Some(v) = &t.view {
+                        let _ = v.evaluate_script(&format!("window.__navRestore && window.__navRestore({}, {})", t.scroll_y, t.media_t));
+                    }
+                }
+                if finished {
+                    let title = t.title.clone();
+                    self.history.record(&url, &title);
+                    self.save_session();
+                } else if i == self.active && matches!(self.popup.kind, Some(PopKind::Fill | PopKind::Suggest)) {
+                    self.hide_popup(); // la burbuja de "rellenar" era para la página anterior
+                }
+                self.render();
+            }
+            UserEvent::Title { tab, title } => {
+                let Some(i) = self.tab_idx(tab) else { return };
+                self.tabs[i].title = title.clone();
+                let url = self.tabs[i].url.clone();
+                self.history.set_title(&url, &title);
+                if i == self.active {
+                    self.update_title();
+                }
+                self.render();
+            }
+            UserEvent::OpenTab(url) => self.new_tab(&url),
+            UserEvent::Dl(tab, e) => self.on_download(tab, e),
+            UserEvent::BraveIcons { found, tried } => {
+                for h in &tried {
+                    match found.get(h) {
+                        Some(png) => {
+                            self.favicons.set(&format!("https://{h}/"), png);
+                        }
+                        None => self.favicons.mark_missing(h),
+                    }
+                }
+                self.favicons.flush();
+                self.render();
+            }
+            UserEvent::Favicon { tab, url, png } => {
+                // Solo si la pestaña sigue en ese sitio (pudo navegar mientras se leía el ícono).
+                let same = self.tab_idx(tab).is_some_and(|i| favicons::key(&self.tabs[i].live_url()) == favicons::key(&url));
+                if same && self.favicons.set(&url, &png) {
+                    self.render();
+                }
+            }
+        }
+    }
+
+    fn on_download(&mut self, tab: u64, e: DlEvent) {
+        match e {
+            DlEvent::Started { id, url, path, total } => {
+                let name = std::path::Path::new(&path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("descarga")
+                    .to_string();
+                self.dl_tab.insert(id, tab);
+                self.downloads.insert(
+                    0,
+                    Download { id, url, path, name: name.clone(), received: 0, total, state: "progress".into(), started: history::now() },
+                );
+                if !matches!(self.popup.kind, Some(PopKind::Fill | PopKind::Save)) {
+                    self.show_popup(PopKind::Download, json!({ "mode": "download", "name": name }), false, None);
+                }
+                self.render();
+            }
+            DlEvent::Progress { id, received, total } => {
+                if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
+                    d.received = received;
+                    if total > 0 {
+                        d.total = total;
+                    }
+                }
+                if self.dl_ui_at.elapsed() >= Duration::from_millis(300) {
+                    self.dl_ui_at = Instant::now();
+                    self.render();
+                }
+            }
+            DlEvent::State { id, state, received } => {
+                if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
+                    d.state = state.into();
+                    d.received = received;
+                    if state == "done" && d.total <= 0 {
+                        d.total = received;
+                    }
+                }
+                if matches!(state, "done" | "failed" | "canceled") {
+                    self.dl_hook.ops.borrow_mut().remove(&id);
+                    self.dl_tab.remove(&id);
+                    self.save_downloads();
+                }
+                self.render();
+            }
+        }
+    }
+
+    fn on_content(&mut self, tab: u64, src: String, body: String) {
+        let body = Zeroizing::new(body);
+        let Ok(mut v) = serde_json::from_str::<Value>(&body) else { return };
+        let is_active = tab == self.active_id();
+        let origin = origin_of(&src);
+        if let Some(r) = v.get("r").filter(|r| r.is_object()) {
+            let f = |k: &str| r[k].as_f64().unwrap_or(0.0);
+            if f("w") > 0.0 {
+                self.fields.insert(tab, (f("x"), f("y"), f("w"), f("h")));
+            }
+        }
+        match v["t"].as_str().unwrap_or("") {
+            "field" => {}
+            "state" => {
+                if let Some(i) = self.tab_idx(tab) {
+                    self.tabs[i].scroll_y = v["y"].as_f64().unwrap_or(0.0).max(0.0);
+                    self.tabs[i].media_t = v["media"].as_f64().unwrap_or(0.0).max(0.0);
+                }
+            }
+            "url-changed" => {
+                // Navegación interna (pushState): YouTube, Gmail, Jira… cambian de página sin recargar.
+                let Some(i) = self.tab_idx(tab) else { return };
+                if self.tabs[i].url != src && (src.starts_with("http://") || src.starts_with("https://")) {
+                    let title = take_str(&mut v, "title");
+                    self.tabs[i].url = src.clone();
+                    self.history.record(&src, &title);
+                    self.save_session();
+                    if is_active {
+                        self.render();
+                    }
+                }
+            }
+            "page-click" => {
+                if is_active && matches!(self.popup.kind, Some(PopKind::Suggest | PopKind::Menu)) {
+                    self.hide_popup();
+                }
+            }
+            "login-form" => {
+                // Burbuja automática: solo si hay bóveda, en la pestaña activa y sin descartar este sitio.
+                if !is_active || !self.vault.exists() || self.dismissed.contains(&origin) {
+                    return;
+                }
+                // Segundo paso de un login en dos pasos: completa la contraseña de la cuenta elegida.
+                if v["step"].as_str() == Some("password") && self.vault.is_unlocked() {
+                    if let Some((t, o, u)) = self.last_fill.clone() {
+                        if t == tab && o == origin && self.vault.get(&o, &u).is_some() {
+                            self.fill(&u);
+                            return;
+                        }
+                    }
+                }
+                if self.popup.kind.is_some() {
+                    return;
+                }
+                if !self.vault.is_unlocked() || !self.creds_for(&origin).is_empty() {
+                    self.login_popup(false);
+                }
+            }
+            "key" => match v["k"].as_str().unwrap_or("") {
+                "t" => self.new_tab(NEW_TAB),
+                "w" => self.close_tab(tab),
+                "l" => self.focus_address(),
+                "h" => self.ui_call("ui.openPanel('history')"),
+                "j" => self.ui_call("ui.openPanel('downloads')"),
+                _ => {}
+            },
+            "login-submit" => {
+                if !(origin.starts_with("https://") || origin.starts_with("http://")) {
+                    return;
+                }
+                let username = Zeroizing::new(take_str(&mut v, "u"));
+                let password = Zeroizing::new(take_str(&mut v, "p"));
+                if password.is_empty() {
+                    return;
+                }
+                if self.vault.is_unlocked()
+                    && self.vault.get(&origin, &username).is_some_and(|c| c.password == *password)
+                {
+                    return; // ya guardada tal cual
+                }
+                let state = json!({
+                    "mode": "save", "origin": origin, "user": username.as_str(), "vault": self.vault_state(),
+                });
+                self.pending = Some(Pending { tab, origin, username, password });
+                self.show_popup(PopKind::Save, state, false, None);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_ui(&mut self, body: String) {
+        let body = Zeroizing::new(body);
+        let Ok(mut v) = serde_json::from_str::<Value>(&body) else { return };
+        let t = v["t"].as_str().unwrap_or("").to_string();
+        let id = v["id"].as_u64().unwrap_or(0);
+        match t.as_str() {
+            "ready" => self.render(),
+            "navigate" => {
+                let u = take_str(&mut v, "url");
+                self.navigate(&u);
+            }
+            "open-url" => {
+                let url = take_str(&mut v, "url");
+                if v["newTab"].as_bool().unwrap_or(false) {
+                    self.new_tab(&normalize(&url, self.settings.search_template()));
+                } else {
+                    self.navigate(&url);
+                }
+            }
+            "back" => self.eval_active("history.back()"),
+            "forward" => self.eval_active("history.forward()"),
+            "reload" => match self.active_view() {
+                Some(view) => {
+                    let _ = view.reload();
+                }
+                None => self.activate(self.active),
+            },
+            "new-tab" => self.new_tab(NEW_TAB),
+            "close-tab" => self.close_tab(id),
+            "select-tab" => {
+                if let Some(i) = self.tab_idx(id) {
+                    self.activate(i);
+                }
+            }
+            "pin-tab" => {
+                if let Some(i) = self.tab_idx(id) {
+                    self.tabs[i].pinned = !self.tabs[i].pinned;
+                    self.render();
+                    self.save_session();
+                }
+            }
+            "key" => {
+                if v["k"].as_str() == Some("w") {
+                    self.close_tab(self.active_id());
+                }
+            }
+            "panel" => {
+                self.panel = v["open"].as_bool().unwrap_or(false);
+                if self.panel {
+                    self.hide_popup();
+                }
+                self.layout();
+                if !self.panel {
+                    if let Some(view) = self.active_view() {
+                        let _ = view.focus();
+                    }
+                }
+            }
+
+            // --- barra de direcciones: sugerencias desde marcadores e historial ---
+            "suggest" => {
+                let q = take_str(&mut v, "q");
+                let (x, w) = (v["x"].as_f64().unwrap_or(110.0), v["w"].as_f64().unwrap_or(600.0));
+                self.suggest(&q, x, w);
+            }
+            "suggest-sel" => {
+                if self.popup.kind == Some(PopKind::Suggest) {
+                    self.popup_call(&format!("pop.select({})", v["sel"].as_i64().unwrap_or(0)));
+                }
+            }
+            "suggest-hide" => {
+                if self.popup.kind == Some(PopKind::Suggest) {
+                    self.hide_popup();
+                }
+            }
+
+            // --- burbuja ---
+            "pop-size" => self.popup_sized(v["h"].as_f64().unwrap_or(120.0)),
+            "pop-close" => {
+                if self.popup.kind == Some(PopKind::Fill) {
+                    self.dismissed.insert(origin_of(&self.current_url()));
+                }
+                if self.popup.kind == Some(PopKind::Save) {
+                    if let Some(p) = self.pending.take() {
+                        self.dismissed.insert(p.origin.clone());
+                    }
+                }
+                self.hide_popup();
+                if let Some(view) = self.active_view() {
+                    let _ = view.focus();
+                }
+            }
+            "menu-toggle" => {
+                if self.popup.kind == Some(PopKind::Menu) {
+                    self.hide_popup();
+                } else {
+                    let (w, _) = logical_size(&self.window);
+                    let state = json!({ "mode": "menu", "vault": self.vault_state() });
+                    self.show_popup(PopKind::Menu, state, false, Some(((w - 248.0).max(0.0), 240.0)));
+                }
+            }
+            "toolbar-click" => {
+                if self.popup.kind == Some(PopKind::Menu) {
+                    self.hide_popup();
+                }
+            }
+            "key-click" => {
+                if self.popup.kind == Some(PopKind::Fill) {
+                    self.hide_popup();
+                } else {
+                    self.login_popup(true);
+                }
+            }
+            "open-panel" => {
+                let name = take_str(&mut v, "name");
+                self.hide_popup();
+                if name == "passwords" && !self.vault.is_unlocked() {
+                    let create = !self.vault.exists();
+                    self.show_popup(PopKind::Fill, json!({ "mode": "unlock", "create": create, "after": "passwords" }), true, None);
+                } else {
+                    self.ui_call(&format!("ui.openPanel({})", json!(name)));
+                }
+            }
+
+            // --- bóveda ---
+            "vault-create" | "vault-unlock" => {
+                let pw = Zeroizing::new(take_str(&mut v, "pw"));
+                let after = take_str(&mut v, "after");
+                let r = if t == "vault-create" { self.vault.create(&pw) } else { self.vault.unlock(&pw) };
+                self.render();
+                if r.is_ok() {
+                    self.after_unlock(&after);
+                } else {
+                    self.pop_result(&r);
+                }
+            }
+            "vault-lock" => {
+                self.vault.lock();
+                if self.popup.kind == Some(PopKind::Menu) {
+                    self.hide_popup();
+                }
+                self.render();
+            }
+            "vault-list" => self.send_vault_list(),
+            "vault-add" => {
+                let raw = take_str(&mut v, "origin");
+                let origin = origin_of(&if raw.contains("://") { raw } else { format!("https://{raw}") });
+                let user = Zeroizing::new(take_str(&mut v, "user"));
+                let pass = Zeroizing::new(take_str(&mut v, "pass"));
+                let r = if origin == "null" || pass.is_empty() {
+                    Err("Indica el sitio y la contraseña".to_string())
+                } else {
+                    self.vault.upsert(&origin, &user, &pass)
+                };
+                self.result("add", r);
+            }
+            "vault-delete" => {
+                let (o, u) = (take_str(&mut v, "origin"), take_str(&mut v, "user"));
+                let r = self.vault.remove(&o, &u);
+                self.result("delete", r);
+            }
+            "vault-reveal" => {
+                let (o, u) = (take_str(&mut v, "origin"), take_str(&mut v, "user"));
+                if let Some(c) = self.vault.get(&o, &u) {
+                    let js = Zeroizing::new(format!("ui.reveal({}, {}, {})", *js_str(&o), *js_str(&u), *js_str(&c.password)));
+                    self.ui_call(&js);
+                }
+                self.vault.touch();
+            }
+            "fill" => {
+                let u = take_str(&mut v, "user");
+                self.fill(&u);
+                self.hide_popup();
+            }
+            "save-login" => {
+                let accept = v["accept"].as_bool().unwrap_or(false);
+                let master = Zeroizing::new(take_str(&mut v, "pw"));
+                self.save_login(accept, &master);
+            }
+
+            // --- marcadores ---
+            "bm-toggle" => self.toggle_bookmark(),
+            "bm-remove" => {
+                let url = take_str(&mut v, "url");
+                self.bookmarks.retain(|b| b.url != url);
+                store::save(&self.paths.bookmarks, &self.bookmarks);
+                self.render();
+            }
+
+            // --- importar desde Brave ---
+            "import" => {
+                let what = take_str(&mut v, "what");
+                let master = Zeroizing::new(take_str(&mut v, "pw"));
+                let kinds: &[&str] = if what == "all" { &["bookmarks", "tabs", "history", "passwords"] } else { &[what.as_str()] };
+                for k in kinds {
+                    let r = self.import_from_brave(k, &master);
+                    let payload = json!({ "kind": k, "ok": r.is_ok(), "msg": r.unwrap_or_else(|e| e) });
+                    self.ui_call(&format!("ui.importResult({payload})"));
+                }
+                self.render();
+            }
+
+            // --- historial ---
+            "history-query" => {
+                let q = take_str(&mut v, "q");
+                let items: Vec<Value> = self
+                    .history
+                    .search(&q, 400)
+                    .into_iter()
+                    .map(|h| json!({ "url": h.url, "title": h.title, "ts": h.ts, "count": h.count }))
+                    .collect();
+                self.ui_call(&format!("ui.historyList({})", Value::Array(items)));
+            }
+            "history-remove" => {
+                let url = take_str(&mut v, "url");
+                self.history.remove(&url);
+                self.history.flush();
+            }
+            "history-clear" => {
+                self.history.clear();
+                self.history.flush();
+                self.ui_call("ui.historyList([])");
+            }
+
+            // --- descargas ---
+            "dl-pause" | "dl-resume" | "dl-cancel" => {
+                downloads::control(&self.dl_hook.ops, id, &t[3..]);
+            }
+            "dl-open" | "dl-folder" => {
+                if let Some(d) = self.downloads.iter().find(|d| d.id == id) {
+                    if t == "dl-open" && d.state == "done" {
+                        downloads::open_file(&d.path);
+                    } else if std::path::Path::new(&d.path).exists() {
+                        downloads::show_in_folder(&d.path);
+                    } else {
+                        downloads::open_file(&self.dl_hook.dir.display().to_string());
+                    }
+                }
+            }
+            "dl-remove" => {
+                downloads::control(&self.dl_hook.ops, id, "cancel");
+                self.downloads.retain(|d| d.id != id);
+                self.save_downloads();
+                self.render();
+            }
+            "dl-clear" => {
+                self.downloads.retain(|d| d.state == "progress" || d.state == "paused");
+                self.save_downloads();
+                self.render();
+            }
+            "dl-dir" => downloads::open_file(&self.dl_hook.dir.display().to_string()),
+
+            // --- ventana sin marco ---
+            "win-drag" => {
+                let _ = self.window.drag_window();
+            }
+            "win-max" => self.window.set_maximized(!self.window.is_maximized()),
+            "win-min" => self.window.set_minimized(true),
+            "win-close" => self.quit = true,
+            "win-resize" => {
+                use tao::window::ResizeDirection as D;
+                let dir = match v["dir"].as_str().unwrap_or("") {
+                    "NorthWest" => D::NorthWest,
+                    "NorthEast" => D::NorthEast,
+                    _ => D::North,
+                };
+                let _ = self.window.drag_resize_window(dir);
+            }
+
+            // --- configuración ---
+            "settings-set" => {
+                let r = serde_json::from_value::<Settings>(v["settings"].take())
+                    .map_err(|e| e.to_string())
+                    .and_then(Settings::sanitized);
+                let r = r.map(|s| {
+                    self.settings = s;
+                    store::save(&self.paths.settings, &self.settings);
+                    self.apply_theme();
+                });
+                self.result("settings", r);
+            }
+            _ => {}
+        }
+    }
+
+    fn suggest(&mut self, q: &str, x: f64, w: f64) {
+        let q = q.trim();
+        if q.is_empty() {
+            if self.popup.kind == Some(PopKind::Suggest) {
+                self.hide_popup();
+            }
+            self.ui_call("ui.suggestions([])");
+            return;
+        }
+        let first_url = normalize(q, self.settings.search_template());
+        let is_search = first_url != q && !first_url.ends_with(&format!("://{q}"));
+        let mut items = vec![json!({
+            "kind": "s",
+            "url": first_url,
+            "title": if is_search { format!("Buscar «{q}» en {}", self.settings.search_name()) } else { format!("Ir a {q}") },
+        })];
+        let mut seen: HashSet<String> = HashSet::new();
+        let ql = q.to_lowercase();
+        for b in self.bookmarks.iter().filter(|b| format!("{} {}", b.url, b.title).to_lowercase().contains(&ql)).take(3) {
+            if seen.insert(b.url.clone()) {
+                items.push(json!({ "kind": "b", "url": b.url, "title": b.title }));
+            }
+        }
+        for h in self.history.suggest(q, 8) {
+            if items.len() >= 8 {
+                break;
+            }
+            if seen.insert(h.url.clone()) {
+                items.push(json!({ "kind": "h", "url": h.url, "title": h.title }));
+            }
+        }
+        let list = Value::Array(items);
+        self.ui_call(&format!("ui.suggestions({list})"));
+        self.show_popup(PopKind::Suggest, json!({ "mode": "suggest", "items": list, "sel": 0 }), false, Some((x, w)));
+    }
+
+    fn fill(&mut self, user: &str) {
+        if !self.vault.is_unlocked() {
+            return;
+        }
+        let Some(view) = self.tabs.get(self.active).and_then(|t| t.view.as_ref()) else { return };
+        let Ok(url) = view.url() else { return };
+        let origin = origin_of(&url);
+        let cred = self.vault.get(&origin, user).or_else(|| self.vault.find(&origin).into_iter().next());
+        let Some(c) = cred else { return };
+        self.last_fill = Some((self.tabs[self.active].id, origin.clone(), c.username.clone()));
+        // Solo se rellena si el origen ACTUAL de la pestaña coincide con el guardado.
+        let js = Zeroizing::new(format!(
+            "window.__navFill && window.__navFill({}, {})",
+            *js_str(&c.username),
+            *js_str(&c.password)
+        ));
+        let _ = view.evaluate_script(&js);
+        let _ = view.focus();
+        self.vault.touch();
+    }
+
+    fn save_login(&mut self, accept: bool, master: &str) {
+        if !accept {
+            self.pending = None;
+            self.hide_popup();
+            return;
+        }
+        if !self.vault.is_unlocked() {
+            let r = if self.vault.exists() { self.vault.unlock(master) } else { self.vault.create(master) };
+            if r.is_err() {
+                return self.pop_result(&r);
+            }
+        }
+        let r = match self.pending.take() {
+            Some(p) => self.vault.upsert(&p.origin, &p.username, &p.password),
+            None => Ok(()),
+        };
+        self.render();
+        if r.is_ok() {
+            self.popup_call("pop.show({mode:'info', text:'Contraseña guardada en la bóveda cifrada.'})");
+        } else {
+            self.pop_result(&r);
+        }
+    }
+
+    /// Importa una categoría desde Brave. Devuelve el mensaje para mostrar.
+    fn import_from_brave(&mut self, kind: &str, master: &str) -> Result<String, String> {
+        if kind == "passwords-csv" {
+            return self.import_password_csv(master);
+        }
+        let brave = import::Brave::locate()?;
+        match kind {
+            "bookmarks" => {
+                let mut added = 0;
+                for b in brave.bookmarks()? {
+                    if !self.bookmarks.iter().any(|x| x.url == b.url) {
+                        self.bookmarks.push(b);
+                        added += 1;
+                    }
+                }
+                store::save(&self.paths.bookmarks, &self.bookmarks);
+                let urls: Vec<String> = self.bookmarks.iter().map(|b| b.url.clone()).collect();
+                let icons = self.import_brave_icons(&brave, &urls);
+                Ok(format!("{added} marcadores nuevos, {icons} íconos"))
+            }
+            "tabs" => {
+                let t = brave.tabs()?;
+                let open: HashSet<String> = self.tabs.iter().map(|t| t.live_url()).collect();
+                let mut added = 0;
+                for st in t.tabs.iter().filter(|st| !open.contains(&st.url)) {
+                    let id = self.alloc_id();
+                    // Quedan suspendidas: no cargan hasta que se abren.
+                    self.tabs.push(Tab::new(id, &st.url, &st.title, st.pinned));
+                    added += 1;
+                }
+                // Si solo había una pestaña en blanco, se reemplaza.
+                if added > 0 && self.tabs.len() > added && self.tabs[0].url == NEW_TAB && self.tabs.len() - added == 1 {
+                    let id = self.tabs[0].id;
+                    self.close_tab(id);
+                }
+                self.save_session();
+                let urls: Vec<String> = self.tabs.iter().map(|t| t.url.clone()).collect();
+                self.import_brave_icons(&brave, &urls);
+                let note = if t.stale { " (de la sesión anterior: Brave está abierto)" } else { "" };
+                Ok(format!("{added} pestañas abiertas{note}"))
+            }
+            "history" => {
+                let items = brave.history(history::MAX_ITEMS)?;
+                let n = self.history.import(items.into_iter().map(|h| history::Visit {
+                    url: h.url,
+                    title: h.title,
+                    ts: h.ts,
+                    count: h.count,
+                }));
+                self.history.flush();
+                Ok(format!("{n} páginas nuevas en el historial"))
+            }
+            "passwords" => {
+                let p = brave.passwords()?;
+                if p.logins.is_empty() && p.locked > 0 {
+                    return Err(format!(
+                        "Brave protege sus {} contraseñas con cifrado propio (v20): usa «Contraseñas desde CSV»",
+                        p.locked
+                    ));
+                }
+                self.ensure_vault(master)?;
+                let (added, updated) = self
+                    .vault
+                    .import(p.logins.iter().map(|l| (l.origin.as_str(), l.username.as_str(), l.password.as_str())))?;
+                let mut msg = format!("{added} contraseñas nuevas, {updated} actualizadas");
+                if p.locked > 0 {
+                    msg.push_str(&format!(
+                        ". {} están protegidas por Brave y no se pueden leer desde fuera: expórtalas desde \
+                         brave://password-manager/settings (Exportar contraseñas) a Descargas y usa «Importar CSV»",
+                        p.locked
+                    ));
+                }
+                Ok(msg)
+            }
+            _ => Err("Opción de importación desconocida".into()),
+        }
+    }
+
+    /// Trae de Brave los íconos que falten para estas URLs. Devuelve cuántos se agregaron.
+    fn import_brave_icons(&mut self, brave: &import::Brave, urls: &[String]) -> usize {
+        let hosts: HashSet<String> = urls.iter().filter(|u| !self.favicons.has(u)).filter_map(|u| favicons::key(u)).collect();
+        if hosts.is_empty() {
+            return 0;
+        }
+        let Ok(found) = brave.favicons(&hosts) else { return 0 };
+        let n = found.iter().filter(|(h, png)| self.favicons.set(&format!("https://{h}/"), png)).count();
+        self.favicons.flush();
+        n
+    }
+
+    fn import_password_csv(&mut self, master: &str) -> Result<String, String> {
+        let path = import::find_password_csv(&self.dl_hook.dir).ok_or_else(|| {
+            format!("No hay un CSV de contraseñas en {}. Expórtalo desde brave://password-manager/settings", self.dl_hook.dir.display())
+        })?;
+        self.ensure_vault(master)?;
+        let logins = import::read_password_csv(&path)?;
+        let (added, updated) = self
+            .vault
+            .import(logins.iter().map(|l| (l.origin.as_str(), l.username.as_str(), l.password.as_str())))?;
+        drop(logins);
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        import::shred(&path)?;
+        Ok(format!("{added} contraseñas nuevas, {updated} actualizadas desde «{name}» (el CSV se borró)"))
+    }
+
+    /// Desbloquea (o crea) la bóveda con la contraseña maestra escrita en el panel.
+    fn ensure_vault(&mut self, master: &str) -> Result<(), String> {
+        if self.vault.is_unlocked() {
+            return Ok(());
+        }
+        if master.is_empty() {
+            return Err("Escribe la contraseña maestra de la bóveda".into());
+        }
+        if self.vault.exists() { self.vault.unlock(master) } else { self.vault.create(master) }
+    }
+
+    fn send_vault_list(&mut self) {
+        let items: Vec<Value> = self
+            .vault
+            .list()
+            .into_iter()
+            .map(|(origin, user)| json!({ "origin": origin, "user": user }))
+            .collect();
+        self.vault.touch();
+        self.ui_call(&format!("ui.vaultList({})", Value::Array(items)));
+    }
+
+    fn toggle_bookmark(&mut self) {
+        let url = self.current_url();
+        if url.is_empty() || url == NEW_TAB {
+            return;
+        }
+        if self.bookmarks.iter().any(|b| b.url == url) {
+            self.bookmarks.retain(|b| b.url != url);
+        } else {
+            let title = self.tabs[self.active].title.clone();
+            self.bookmarks.push(Bookmark { title: if title.is_empty() { url.clone() } else { title }, url });
+        }
+        store::save(&self.paths.bookmarks, &self.bookmarks);
+        self.render();
+    }
+
+    fn apply_theme(&self) {
+        let t = &self.settings.theme;
+        // El esquema de color es del perfil: aplica a barra, burbuja y páginas que respetan prefers-color-scheme.
+        let _ = self.toolbar.set_theme(wry_theme(t));
+        let _ = self.popup_view.set_theme(wry_theme(t));
+        self.window.set_theme(tao_theme(t));
+        let bg = self.bg_color();
+        self.window.set_background_color(Some(bg));
+        for v in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
+            let _ = v.set_theme(wry_theme(t));
+            let _ = v.set_background_color(bg);
+        }
+    }
+
+    /// Fondo de la ventana y de las vistas mientras la página no pinta (evita el destello blanco).
+    fn bg_color(&self) -> (u8, u8, u8, u8) {
+        let dark = match self.settings.theme.as_str() {
+            "dark" => true,
+            "light" => false,
+            _ => self.window.theme() == tao::window::Theme::Dark,
+        };
+        if dark { (0x1f, 0x21, 0x25, 255) } else { (255, 255, 255, 255) }
+    }
+
+    fn vault_state(&self) -> &'static str {
+        if !self.vault.exists() {
+            "none"
+        } else if self.vault.is_unlocked() {
+            "unlocked"
+        } else {
+            "locked"
+        }
+    }
+
+    fn result(&self, action: &str, r: Result<(), String>) {
+        self.render(); // primero el estado nuevo, luego el resultado
+        let payload = json!({ "action": action, "ok": r.is_ok(), "error": r.err() });
+        self.ui_call(&format!("ui.result({payload})"));
+    }
+
+    fn render(&self) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let url = self.current_url();
+        let origin = origin_of(&url);
+        let tabs: Vec<Value> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                json!({
+                    "id": t.id, "title": t.title, "url": t.url, "active": i == self.active,
+                    "pinned": t.pinned, "icon": self.favicons.get(&t.url), "suspended": t.view.is_none() && i != self.active, "loading": t.loading,
+                })
+            })
+            .collect();
+        let engines: Vec<Value> = store::ENGINES.iter().map(|e| json!({ "id": e.0, "name": e.1 })).collect();
+        let state = json!({
+            "tabs": tabs,
+            "url": if tab.url == NEW_TAB { String::new() } else { url.clone() },
+            "bookmarked": self.bookmarks.iter().any(|b| b.url == url),
+            "bookmarks": self.bookmarks.iter().map(|b| json!({ "title": b.title, "url": b.url, "icon": self.favicons.get(&b.url) })).collect::<Vec<_>>(),
+            "vault": self.vault_state(),
+            "creds": self.creds_for(&origin),
+            "downloads": self.downloads.iter().take(100).collect::<Vec<_>>(),
+            "dlDir": self.dl_hook.dir.display().to_string(),
+            "settings": self.settings,
+            "maximized": self.maximized,
+            "engines": engines,
+        });
+        self.ui_call(&format!("ui.render({state})"));
+        self.popup_call(&format!("pop.accent({})", json!(self.settings.accent)));
+    }
+
+    fn ui_call(&self, js: &str) {
+        let _ = self.toolbar.evaluate_script(&format!("window.ui && {js}"));
+    }
+
+    fn update_title(&self) {
+        let t = self.tabs.get(self.active).map(|t| t.title.as_str()).unwrap_or("");
+        self.window.set_title(&if t.is_empty() { "Duckint".to_string() } else { format!("{t} — Duckint") });
+    }
+
+    fn save_session(&self) {
+        let s = Session {
+            tabs: self
+                .tabs
+                .iter()
+                .map(|t| SessionTab { url: t.live_url(), title: t.title.clone(), pinned: t.pinned })
+                .collect(),
+            active: self.active,
+        };
+        store::save(&self.paths.session, &s);
+    }
+
+    fn save_downloads(&self) {
+        let done: Vec<&Download> = self.downloads.iter().take(100).collect();
+        store::save(&self.paths.downloads, &done);
+    }
+
+    fn housekeeping(&mut self) {
+        let mut changed = false;
+        let active = self.active;
+        let suspend = self.settings.suspend_minutes;
+        let downloading: HashSet<u64> = self.dl_tab.values().copied().collect();
+        // Con poca RAM libre en el PC se suspende antes, para que la pestaña activa no tenga que paginar.
+        let low_memory = available_memory_mb().is_some_and(|mb| mb < LOW_MEMORY_MB);
+        if suspend > 0 || low_memory {
+            let normal = if suspend > 0 { Duration::from_secs(suspend * 60) } else { Duration::MAX };
+            let after = if low_memory { normal.min(LOW_MEMORY_SUSPEND) } else { normal };
+            for (i, t) in self.tabs.iter_mut().enumerate() {
+                if i != active
+                    && !t.pinned
+                    && t.view.is_some()
+                    && !downloading.contains(&t.id)
+                    && t.last_active.elapsed() >= after
+                    && !t.view.as_ref().is_some_and(playing_audio) // no cortar música/videos de fondo
+                {
+                    t.url = t.live_url(); // la página donde quedó, no la de la carga inicial
+                    t.restore = t.scroll_y > 0.0 || t.media_t > 5.0;
+                    t.view = None; // destruye el renderer de la pestaña
+                    t.loading = false;
+                    changed = true;
+                }
+            }
+        }
+        if self.vault.is_unlocked() && self.vault.idle_for() >= Duration::from_secs(self.settings.autolock_minutes * 60) {
+            self.vault.lock();
+            changed = true;
+        }
+        self.history.flush();
+        self.favicons.flush();
+        if changed {
+            self.render();
+        }
+        self.next_tick = Instant::now() + HOUSEKEEPING_EVERY;
+    }
+}
+
+/// RAM física disponible en Windows, en MB.
+fn available_memory_mb() -> Option<u64> {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    unsafe { GlobalMemoryStatusEx(&mut m).ok()? };
+    Some(m.ullAvailPhys / (1024 * 1024))
+}
+
+/// Trae una vista al frente (las vistas creadas después quedan encima en el orden Z).
+fn raise(view: &WebView) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    };
+    unsafe {
+        let mut h = HWND::default();
+        if view.controller().ParentWindow(&mut h).is_ok() {
+            let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// ¿La pestaña está reproduciendo audio? (no se suspende, igual que en Chrome)
+fn playing_audio(view: &WebView) -> bool {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+    use windows::core::{Interface, BOOL};
+    let Ok(wv) = view.webview().cast::<ICoreWebView2_8>() else { return false };
+    let mut b = BOOL(0);
+    unsafe { wv.IsDocumentPlayingAudio(&mut b).is_ok() && b.as_bool() }
+}
+
+/// Esquinas redondeadas de la ventana principal (Windows 11).
+fn round_window(window: &Window) {
+    use tao::platform::windows::WindowExtWindows;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+    let pref = DWMWCP_ROUND;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            HWND(window.hwnd() as _),
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as _,
+            std::mem::size_of_val(&pref) as u32,
+        );
+    }
+}
+
+/// Recorta una vista hija con esquinas redondeadas (las ventanas hijas no reciben las esquinas de DWM).
+fn round_view(view: &WebView, w: f64, h: f64, radius: f64) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+    unsafe {
+        let mut hwnd = HWND::default();
+        if view.controller().ParentWindow(&mut hwnd).is_ok() {
+            let r = (radius * 2.0).round() as i32;
+            let rgn = CreateRoundRectRgn(0, 0, w.round() as i32 + 1, h.round() as i32 + 1, r, r);
+            SetWindowRgn(hwnd, Some(rgn), true); // la región pasa a ser del sistema
+        }
+    }
+}
+
+fn wry_theme(t: &str) -> wry::Theme {
+    match t {
+        "light" => wry::Theme::Light,
+        "dark" => wry::Theme::Dark,
+        _ => wry::Theme::Auto,
+    }
+}
+
+fn tao_theme(t: &str) -> Option<tao::window::Theme> {
+    match t {
+        "light" => Some(tao::window::Theme::Light),
+        "dark" => Some(tao::window::Theme::Dark),
+        _ => None,
+    }
+}
+
+fn logical_size(window: &Window) -> (f64, f64) {
+    let s = window.inner_size().to_logical::<f64>(window.scale_factor());
+    (s.width, s.height)
+}
+
+fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
+    Rect {
+        position: LogicalPosition::new(x, y).into(),
+        size: LogicalSize::new(w.max(1.0), h.max(1.0)).into(),
+    }
+}
+
+fn origin_of(u: &str) -> String {
+    url::Url::parse(u).map(|u| u.origin().ascii_serialization()).unwrap_or_else(|_| "null".into())
+}
+
+fn take_str(v: &mut Value, k: &str) -> String {
+    match v.get_mut(k) {
+        Some(Value::String(s)) => std::mem::take(s),
+        _ => String::new(),
+    }
+}
+
+fn js_str(s: &str) -> Zeroizing<String> {
+    Zeroizing::new(serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into()))
+}
+
+/// Texto de la barra de direcciones → URL (o búsqueda con la plantilla del buscador, que lleva %s).
+fn normalize(input: &str, search: &str) -> String {
+    let s = input.trim();
+    let lower = s.to_ascii_lowercase();
+    if ["http://", "https://", "about:", "file:", "edge:", "data:"].iter().any(|p| lower.starts_with(p)) {
+        return s.to_string();
+    }
+    let host = lower.split(['/', ':']).next().unwrap_or("");
+    let is_local = host == "localhost" || host.parse::<std::net::Ipv4Addr>().is_ok();
+    if !s.contains(' ') && (is_local || host.contains('.')) {
+        return format!("{}{s}", if is_local { "http://" } else { "https://" });
+    }
+    let q: String = url::form_urlencoded::byte_serialize(s.as_bytes()).collect();
+    search.replace("%s", &q)
+}

@@ -1,0 +1,497 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<style>
+  :root {
+    --bg: #f3f4f6; --bar: #e5e7eb; --tab: #d1d5db; --tab-active: #ffffff; --fg: #111827; --muted: #6b7280;
+    --border: #cbd5e1; --input: #ffffff; --accent: #2563eb; --accent-fg: #ffffff; --danger: #dc2626;
+    --overlay: rgba(15, 23, 42, .45); --panel: #ffffff; --ok: #16a34a; --hover: #eef2f7; --star: #d97706;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #1f2125; --bar: #2a2d33; --tab: #33363d; --tab-active: #3f434b; --fg: #e5e7eb; --muted: #9ca3af;
+      --border: #44474f; --input: #16181b; --accent: #3b82f6; --accent-fg: #ffffff; --danger: #f87171;
+      --overlay: rgba(0, 0, 0, .55); --panel: #26292e; --ok: #4ade80; --hover: #33363d; --star: #fbbf24;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+    font: 13px/1.3 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif; overflow: hidden; user-select: none; }
+  button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; border-radius: 6px; }
+  button:hover { background: var(--tab); }
+  button:disabled { opacity: .4; cursor: default; }
+  input, select { font: inherit; color: var(--fg); background: var(--input); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 10px; outline: none; user-select: text; }
+  input:focus, select:focus { border-color: var(--accent); }
+
+  #tabs { height: 34px; display: flex; align-items: flex-end; gap: 2px; padding: 0 6px; background: var(--bar); overflow-x: auto; scrollbar-width: none; }
+  .tab { flex: 0 1 200px; min-width: 70px; height: 29px; display: flex; align-items: center; gap: 6px; padding: 0 6px 0 10px;
+    background: var(--tab); border-radius: 8px 8px 0 0; cursor: default; }
+  .tab.active { background: var(--tab-active); }
+  .tab.pinned { flex: 0 0 auto; min-width: 0; }
+  .fav { width: 16px; height: 16px; flex: none; border-radius: 3px; object-fit: contain; }
+  .fav.l { display: inline-grid; place-items: center; font-size: 10px; font-weight: 600; background: var(--tab); color: var(--muted); }
+  .tab.suspended .fav { opacity: .6; }
+  .tab .t { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .tab.suspended .t { color: var(--muted); font-style: italic; }
+  .tab .x { width: 20px; height: 20px; line-height: 18px; font-size: 14px; padding: 0; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); flex: none; animation: pulse 1s infinite alternate; }
+  @keyframes pulse { from { opacity: .3 } to { opacity: 1 } }
+  #newtab { height: 26px; width: 28px; font-size: 18px; margin-bottom: 2px; flex: none; }
+  /* barra de título propia: las pestañas arrastran la ventana */
+  #top { height: 34px; display: flex; background: var(--bar); }
+  #top #tabs { flex: 1; min-width: 0; }
+  .drag { flex: 1 0 40px; align-self: stretch; }
+  #winctl { display: flex; flex: none; }
+  #winctl button { width: 46px; height: 34px; border-radius: 0; font: 15px "Segoe Fluent Icons", "Segoe MDL2 Assets", "Segoe UI Symbol", sans-serif; }
+  #winctl #wclose:hover { background: #c42b1c; color: #fff; }
+  .grip { position: fixed; top: 0; height: 4px; z-index: 10; }
+  #grip-n { left: 8px; right: 8px; cursor: ns-resize; }
+  #grip-nw { left: 0; width: 8px; cursor: nwse-resize; }
+  #grip-ne { right: 0; width: 8px; cursor: nesw-resize; }
+
+  #nav { height: 40px; display: flex; align-items: center; gap: 4px; padding: 0 8px; background: var(--tab-active); }
+  #nav > button { height: 30px; min-width: 30px; font-size: 16px; padding: 0 6px; position: relative; }
+  #addr { flex: 1; height: 30px; border-radius: 15px; padding: 0 14px; }
+  #key.has { color: var(--accent); font-weight: 600; }
+  #star.on { color: var(--star); }
+  #dl .badge { position: absolute; top: 1px; right: 0; min-width: 15px; height: 15px; padding: 0 3px; border-radius: 8px;
+    background: var(--accent); color: var(--accent-fg); font-size: 10px; line-height: 15px; display: none; }
+  #dl.busy .badge { display: block; }
+
+  #bmbar { height: 28px; display: flex; align-items: center; gap: 2px; padding: 0 8px; background: var(--tab-active);
+    border-bottom: 1px solid var(--border); overflow: hidden; }
+  #bmbar button { display: inline-flex; align-items: center; gap: 6px; max-width: 170px; padding: 2px 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
+  #bmbar .empty { color: var(--muted); font-size: 12px; }
+
+  #overlay { position: fixed; inset: 102px 0 0 0; background: var(--overlay); display: none; align-items: flex-start; justify-content: center; padding-top: 28px; }
+  #overlay.open { display: flex; }
+  .panel { width: min(620px, calc(100vw - 32px)); max-height: calc(100vh - 150px); overflow: auto; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 12px; padding: 18px; box-shadow: 0 12px 40px rgba(0,0,0,.3); user-select: text; }
+  .panel h2 { margin: 0 0 6px; font-size: 16px; }
+  .panel h3 { margin: 16px 0 6px; font-size: 13px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+  .panel p { margin: 0 0 12px; color: var(--muted); }
+  .panel .full { width: 100%; margin-top: 8px; }
+  .phead { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .phead h2 { flex: 1; margin: 0; }
+  .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+  .btn { padding: 6px 12px; border: 1px solid var(--border); }
+  .btn.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+  .btn.primary:hover { filter: brightness(1.1); background: var(--accent); }
+  .link { color: var(--accent); padding: 2px 4px; }
+  .err { color: var(--danger); min-height: 18px; margin-top: 8px; }
+  .list { margin: 8px 0 0; padding: 0; list-style: none; }
+  .list li { display: flex; align-items: center; gap: 8px; padding: 8px 4px; border-bottom: 1px solid var(--border); }
+  .list li.click { cursor: pointer; border-radius: 6px; }
+  .list li.click:hover { background: var(--hover); }
+  .list li .info { flex: 1; min-width: 0; }
+  .list li .info div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .list li .sub { color: var(--muted); font-size: 12px; }
+  .list li .time { color: var(--muted); font-size: 12px; width: 42px; flex: none; }
+  .list li button { padding: 4px 8px; font-size: 12px; }
+  .list li button.del { color: var(--danger); }
+  .day { margin: 14px 0 0; font-weight: 600; font-size: 12px; color: var(--muted); }
+  .prog { height: 4px; background: var(--hover); border-radius: 2px; overflow: hidden; margin-top: 5px; }
+  .prog i { display: block; height: 100%; background: var(--accent); }
+  code.pw { font: 12px Consolas, monospace; background: var(--input); padding: 2px 6px; border-radius: 4px; }
+  .opts { display: flex; flex-wrap: wrap; gap: 6px; }
+  .opt { padding: 6px 12px; border: 1px solid var(--border); border-radius: 18px; }
+  .opt.on { border-color: var(--accent); background: var(--accent); color: var(--accent-fg); }
+  .row { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+  .row label { flex: 1; }
+  .saved { color: var(--ok); font-size: 12px; margin-left: 8px; opacity: 0; transition: opacity .3s; }
+  .saved.show { opacity: 1; }
+
+  #menu { position: fixed; top: 74px; right: 8px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 4px; display: none; flex-direction: column; min-width: 230px; box-shadow: 0 8px 24px rgba(0,0,0,.25); z-index: 5; }
+  #menu.open { display: flex; }
+  #menu button { text-align: left; padding: 8px 12px; display: flex; justify-content: space-between; gap: 16px; }
+  #menu button span { color: var(--muted); font-size: 12px; }
+  #menu hr { border: 0; border-top: 1px solid var(--border); margin: 4px 0; }
+</style>
+</head>
+<body>
+<div class="grip" id="grip-nw"></div><div class="grip" id="grip-n"></div><div class="grip" id="grip-ne"></div>
+<div id="top">
+  <div id="tabs"></div>
+  <div id="winctl">
+    <button id="wmin" title="Minimizar">&#xE921;</button>
+    <button id="wmax" title="Maximizar">&#xE922;</button>
+    <button id="wclose" title="Cerrar">&#xE8BB;</button>
+  </div>
+</div>
+<div id="nav">
+  <button id="back" title="Atrás (Alt+←)">&#8592;</button>
+  <button id="fwd" title="Adelante (Alt+→)">&#8594;</button>
+  <button id="reload" title="Recargar (F5)">&#8635;</button>
+  <input id="addr" spellcheck="false" autocomplete="off" placeholder="Busca o escribe una dirección">
+  <button id="key" title="Contraseñas">&#128273;</button>
+  <button id="dl" title="Descargas (Ctrl+J)">&#10515;<span class="badge" id="dlcount"></span></button>
+  <button id="star" title="Agregar a marcadores">&#9734;</button>
+  <button id="more" title="Menú">&#8942;</button>
+</div>
+<div id="bmbar"></div>
+<div id="overlay"><div class="panel" id="panel"></div></div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const send = (m) => window.ipc.postMessage(JSON.stringify(m));
+  const el = (tag, props = {}, ...kids) => {
+    const n = document.createElement(tag);
+    for (const [k, v] of Object.entries(props)) {
+      if (k === 'on') for (const [ev, fn] of Object.entries(v)) n.addEventListener(ev, fn);
+      else if (k === 'class') n.className = v;
+      else n[k] = v;
+    }
+    for (const kid of kids) if (kid != null) n.append(kid);
+    return n;
+  };
+  const btn = (text, fn, cls = '') => el('button', { class: 'btn ' + cls, textContent: text, on: { click: fn } });
+  const fmtSize = (b) => {
+    if (!(b > 0)) return '—';
+    const u = ['B', 'KB', 'MB', 'GB']; let i = 0;
+    while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
+    return b.toLocaleString('es-CL', { maximumFractionDigits: i ? 1 : 0 }) + ' ' + u[i];
+  };
+  let S = { tabs: [], url: '', bookmarks: [], vault: 'none', creds: [], downloads: [], settings: {}, engines: [] };
+  let panelName = null, editingAddr = false, sug = [], sel = 0;
+
+  // ---------- color de acento ----------
+  const ACCENTS = { blue: ['#2563eb', '#3b82f6', 'Azul'], green: ['#16a34a', '#22c55e', 'Verde'], purple: ['#7c3aed', '#a78bfa', 'Morado'], orange: ['#ea580c', '#fb923c', 'Naranja'], pink: ['#db2777', '#f472b6', 'Rosa'] };
+  const darkMq = matchMedia('(prefers-color-scheme: dark)');
+  function applyAccent() {
+    const a = ACCENTS[(S.settings || {}).accent] || ACCENTS.blue;
+    document.documentElement.style.setProperty('--accent', darkMq.matches ? a[1] : a[0]);
+  }
+  darkMq.addEventListener('change', applyAccent);
+
+  // ---------- render ----------
+  function render() {
+    applyAccent();
+    $('tabs').replaceChildren(...S.tabs.map((t) => el('div', {
+      class: 'tab' + (t.active ? ' active' : '') + (t.pinned ? ' pinned' : '') + (t.suspended ? ' suspended' : ''),
+      title: (t.title || t.url) + (t.suspended ? '\n(suspendida: libera RAM, se recarga al abrirla)' : '') + '\nClic derecho: ' + (t.pinned ? 'soltar' : 'fijar (nunca se suspende)'),
+      on: {
+        mousedown: (e) => { if (e.button === 1) { e.preventDefault(); send({ t: 'close-tab', id: t.id }); } else if (e.button === 0) send({ t: 'select-tab', id: t.id }); },
+        contextmenu: (e) => { e.preventDefault(); send({ t: 'pin-tab', id: t.id }); },
+      },
+    },
+    t.loading ? el('span', { class: 'dot' }) : (t.pinned && !t.icon ? el('span', { textContent: '📌' }) : (!t.url || t.url === 'about:blank' ? null : favEl(t.icon, t.url))),
+    t.pinned ? null : el('span', { class: 't', textContent: t.title || (!t.url || t.url === 'about:blank' ? 'Nueva pestaña' : t.url) }),
+    el('button', { class: 'x', textContent: '×', title: 'Cerrar (Ctrl+W)', on: { mousedown: (e) => { e.stopPropagation(); send({ t: 'close-tab', id: t.id }); } } }))),
+    el('button', { id: 'newtab', textContent: '+', title: 'Nueva pestaña (Ctrl+T)', on: { click: () => send({ t: 'new-tab' }) } }),
+    el('div', { class: 'drag' }));
+    $('wmax').innerHTML = S.maximized ? '&#xE923;' : '&#xE922;';
+    $('wmax').title = S.maximized ? 'Restaurar' : 'Maximizar';
+
+    if (!editingAddr) $('addr').value = S.url;
+    $('star').classList.toggle('on', !!S.bookmarked);
+    $('star').innerHTML = S.bookmarked ? '&#9733;' : '&#9734;';
+    $('star').disabled = !S.url;
+    $('key').classList.toggle('has', S.creds.length > 0);
+    $('key').title = S.vault === 'none' ? 'Crear bóveda de contraseñas'
+      : S.vault === 'locked' ? 'Bóveda bloqueada: clic para desbloquear'
+      : S.creds.length ? 'Rellenar contraseña (' + S.creds.join(', ') + ')' : 'Contraseñas';
+    const active = S.downloads.filter((d) => d.state === 'progress').length;
+    $('dl').classList.toggle('busy', active > 0);
+    $('dlcount').textContent = active;
+
+    $('bmbar').replaceChildren(...(S.bookmarks.length ? S.bookmarks.map((b) => el('button', {
+      title: b.url,
+      on: { click: () => send({ t: 'open-url', url: b.url }), auxclick: (e) => { if (e.button === 1) send({ t: 'open-url', url: b.url, newTab: true }); } },
+    }, favEl(b.icon, b.url), el('span', { textContent: b.title || b.url, style: 'overflow:hidden;text-overflow:ellipsis' }))) : [el('span', { class: 'empty', textContent: 'Sin marcadores: usa ☆ para guardar la página actual' })]));
+
+    if (panelName === 'downloads') fillDownloads();
+    if (panelName === 'bookmarks') fillBookmarks();
+  }
+
+  // Ícono del sitio (favicon guardado) o su inicial si todavía no hay.
+  function favEl(icon, url) {
+    if (icon) return el("img", { class: "fav", src: icon, alt: "" });
+    let h = ""; try { h = new URL(url).hostname.replace(/^www./, ""); } catch (_) {}
+    return el("span", { class: "fav l", textContent: (h[0] || "•").toUpperCase() });
+  }
+
+  // ---------- paneles ----------
+  function openPanel(name) {
+    closeMenu();
+    send({ t: 'suggest-hide' });
+    panelName = name;
+    $('panel').replaceChildren(...buildPanel(name));
+    if (name === 'downloads') fillDownloads();
+    if (name === 'bookmarks') fillBookmarks();
+    $('overlay').classList.add('open');
+    send({ t: 'panel', open: true });
+    const first = $('panel').querySelector('input');
+    if (first) setTimeout(() => first.focus(), 30);
+  }
+  function closePanel() {
+    if (!panelName) return;
+    panelName = null;
+    $('overlay').classList.remove('open');
+    $('panel').replaceChildren();
+    send({ t: 'panel', open: false });
+  }
+  const phead = (title, ...extra) => el('div', { class: 'phead' }, el('h2', { textContent: title }), ...extra, btn('Cerrar', closePanel));
+  const errBox = () => el('div', { class: 'err', id: 'err' });
+  function showErr(msg) { const e = $('err'); if (e) e.textContent = msg || ''; }
+
+  function buildPanel(name) {
+    if (name === 'passwords') {
+      const list = el('ul', { class: 'list', id: 'pwlist' }, el('li', {}, el('span', { class: 'sub', textContent: 'Cargando…' })));
+      send({ t: 'vault-list' });
+      let origin = ''; try { origin = S.url ? new URL(S.url).origin : ''; } catch (_) {}
+      const o = el('input', { class: 'full', placeholder: 'Sitio (ej. https://portal.ejemplo.cl)', value: origin });
+      const u = el('input', { class: 'full', placeholder: 'Usuario' });
+      const pw = el('input', { class: 'full', type: 'password', placeholder: 'Contraseña', autocomplete: 'off' });
+      const add = () => { send({ t: 'vault-add', origin: o.value.trim(), user: u.value, pass: pw.value }); pw.value = ''; };
+      return [phead('Contraseñas guardadas'), list, el('h3', { textContent: 'Agregar manualmente' }), o, u, pw, errBox(),
+        el('div', { class: 'actions' }, btn('Agregar', add, 'primary'))];
+    }
+    if (name === 'bookmarks') {
+      return [phead('Marcadores'), el('ul', { class: 'list', id: 'bmlist' })];
+    }
+    if (name === 'history') {
+      const q = el('input', { class: 'full', placeholder: 'Buscar en el historial', on: { input: () => { clearTimeout(q._t); q._t = setTimeout(() => send({ t: 'history-query', q: q.value }), 180); } } });
+      send({ t: 'history-query', q: '' });
+      return [phead('Historial', el('button', { class: 'link', textContent: 'Borrar todo', on: { click: () => { if (confirm('¿Borrar todo el historial?')) send({ t: 'history-clear' }); } } })),
+        q, el('div', { id: 'hist' }, el('p', { textContent: 'Cargando…' }))];
+    }
+    if (name === 'downloads') {
+      return [phead('Descargas',
+        el('button', { class: 'link', textContent: 'Abrir carpeta', on: { click: () => send({ t: 'dl-dir' }) } }),
+        el('button', { class: 'link', textContent: 'Limpiar lista', on: { click: () => send({ t: 'dl-clear' }) } })),
+        el('p', { id: 'dldir' }), el('ul', { class: 'list', id: 'dllist' })];
+    }
+    if (name === 'settings') return buildSettings();
+    if (name === 'import') return buildImport();
+    return [];
+  }
+
+  function fillBookmarks() {
+    const list = $('bmlist'); if (!list) return;
+    list.replaceChildren(...(S.bookmarks.length ? S.bookmarks.map((b) => el('li', { class: 'click', on: { click: () => { send({ t: 'open-url', url: b.url }); closePanel(); } } },
+      favEl(b.icon, b.url),
+      el('div', { class: 'info' }, el('div', { textContent: b.title || b.url }), el('div', { class: 'sub', textContent: b.url })),
+      el('button', { class: 'del', textContent: 'Quitar', on: { click: (e) => { e.stopPropagation(); send({ t: 'bm-remove', url: b.url }); } } })))
+      : [el('li', {}, el('span', { class: 'sub', textContent: 'Todavía no hay marcadores.' }))]));
+  }
+
+  function fillDownloads() {
+    const list = $('dllist'); if (!list) return;
+    $('dldir').textContent = 'Se guardan en ' + (S.dlDir || 'Descargas');
+    const label = { progress: 'Descargando', paused: 'En pausa', done: 'Completada', failed: 'Falló o se interrumpió', canceled: 'Cancelada' };
+    list.replaceChildren(...(S.downloads.length ? S.downloads.map((d) => {
+      const pct = d.total > 0 ? Math.min(100, Math.round(d.received * 100 / d.total)) : null;
+      const status = d.state === 'progress' || d.state === 'paused'
+        ? label[d.state] + ' · ' + fmtSize(d.received) + (d.total > 0 ? ' de ' + fmtSize(d.total) + ' · ' + pct + '%' : '')
+        : label[d.state] + (d.state === 'done' ? ' · ' + fmtSize(d.total || d.received) : '');
+      const acts = [];
+      if (d.state === 'progress') acts.push(btn('Pausar', () => send({ t: 'dl-pause', id: d.id })), btn('Cancelar', () => send({ t: 'dl-cancel', id: d.id })));
+      if (d.state === 'paused') acts.push(btn('Reanudar', () => send({ t: 'dl-resume', id: d.id })), btn('Cancelar', () => send({ t: 'dl-cancel', id: d.id })));
+      if (d.state === 'done') acts.push(btn('Abrir', () => send({ t: 'dl-open', id: d.id }), 'primary'), btn('Mostrar en carpeta', () => send({ t: 'dl-folder', id: d.id })));
+      if (d.state === 'failed' || d.state === 'canceled') acts.push(btn('Reintentar', () => { send({ t: 'open-url', url: d.url, newTab: true }); closePanel(); }));
+      return el('li', {},
+        el('div', { class: 'info' },
+          el('div', { textContent: d.name, title: d.path }),
+          el('div', { class: 'sub', textContent: status }),
+          d.state === 'progress' || d.state === 'paused' ? el('div', { class: 'prog' }, el('i', { style: 'width:' + (pct ?? 30) + '%' })) : null),
+        ...acts,
+        el('button', { class: 'del', textContent: '×', title: 'Quitar de la lista', on: { click: () => send({ t: 'dl-remove', id: d.id }) } }));
+    }) : [el('li', {}, el('span', { class: 'sub', textContent: 'No hay descargas.' }))]));
+  }
+
+  function buildSettings() {
+    const s = { ...S.settings };
+    const saved = el('span', { class: 'saved', textContent: 'Guardado' });
+    const save = () => send({ t: 'settings-set', settings: s });
+    const flash = () => { saved.classList.add('show'); setTimeout(() => saved.classList.remove('show'), 1200); };
+    const choice = (items, get, set) => {
+      const box = el('div', { class: 'opts' });
+      const draw = () => box.replaceChildren(...items.map(([id, name]) => el('button', {
+        class: 'opt' + (get() === id ? ' on' : ''), textContent: name,
+        on: { click: () => { set(id); draw(); custom.style.display = s.search === 'custom' ? '' : 'none'; if (id !== 'custom' || s.custom_search) save(); } },
+      })));
+      draw();
+      return box;
+    };
+    const custom = el('input', { class: 'full', placeholder: 'https://buscador.ejemplo/?q=%s', value: s.custom_search || '',
+      on: { change: () => { s.custom_search = custom.value.trim(); save(); } } });
+    custom.style.display = s.search === 'custom' ? '' : 'none';
+    const minutes = (value, opts, set) => el('select', { on: { change: (e) => { set(Number(e.target.value)); save(); } } },
+      ...opts.map(([v, t]) => el('option', { value: v, textContent: t, selected: v === value })));
+    return [phead('Configuración', saved),
+      el('h3', { textContent: 'Buscador' }),
+      choice([...S.engines.map((e) => [e.id, e.name]), ['custom', 'Personalizado']], () => s.search, (v) => { s.search = v; }),
+      custom,
+      el('h3', { textContent: 'Tema' }),
+      choice([['system', 'Como Windows'], ['light', 'Claro'], ['dark', 'Oscuro']], () => s.theme, (v) => { s.theme = v; }),
+      el('p', { textContent: 'Se aplica a la barra y a las páginas que respetan el tema claro/oscuro.', style: 'margin-top:6px' }),
+      el('h3', { textContent: 'Color de acento' }),
+      choice(Object.entries(ACCENTS).map(([id, a]) => [id, '● ' + a[2]]), () => s.accent, (v) => { s.accent = v; }),
+      el('h3', { textContent: 'Memoria y seguridad' }),
+      el('div', { class: 'row' }, el('label', { textContent: 'Suspender pestañas sin usar después de' }),
+        minutes(s.suspend_minutes, [[0, 'Nunca'], [5, '5 min'], [10, '10 min'], [30, '30 min'], [60, '1 hora']], (v) => { s.suspend_minutes = v; })),
+      el('div', { class: 'row' }, el('label', { textContent: 'Bloquear la bóveda tras' }),
+        minutes(s.autolock_minutes, [[5, '5 min'], [15, '15 min'], [30, '30 min'], [60, '1 hora']], (v) => { s.autolock_minutes = v; })),
+      errBox()].concat([el('span', { hidden: true, _flash: flash, id: 'flash' })]);
+  }
+
+  function buildImport() {
+    const locked = S.vault !== 'unlocked';
+    const pw = el('input', { class: 'full', type: 'password', autocomplete: 'off',
+      placeholder: S.vault === 'none' ? 'Crea la contraseña maestra de la bóveda (mín. 8 caracteres)' : 'Contraseña maestra de la bóveda' });
+    const go = (what) => {
+      for (const k of what === 'all' ? ['bookmarks', 'tabs', 'history', 'passwords'] : [what]) {
+        const s = $('imp-' + k); if (s) { s.className = 'sub'; s.textContent = 'Importando…'; }
+      }
+      send({ t: 'import', what, pw: pw.value });
+    };
+    const row = (kind, label, hint) => el('li', {},
+      el('div', { class: 'info' }, el('div', { textContent: label }), el('div', { class: 'sub', textContent: hint }),
+        el('div', { class: 'sub', id: 'imp-' + kind })),
+      btn('Importar', () => go(kind)));
+    const addr = 'brave://password-manager/settings';
+    return [phead('Importar desde Brave'),
+      el('p', { textContent: 'Lee el perfil de Brave de este usuario. No borra ni cambia nada en Brave y no duplica lo que ya tienes.' }),
+      el('ul', { class: 'list' },
+        row('bookmarks', 'Marcadores', 'Barra de marcadores y otras carpetas'),
+        row('tabs', 'Pestañas abiertas', 'Se abren suspendidas. Con Brave abierto se toman las de su sesión anterior'),
+        row('history', 'Historial', 'Hasta las 5000 páginas visitadas más recientes'),
+        row('passwords', 'Contraseñas', 'Las que Brave permite leer desde fuera'),
+        row('passwords-csv', 'Contraseñas desde CSV', 'Toma el CSV exportado más reciente de Descargas y lo borra al terminar')),
+      locked ? el('h3', { textContent: 'Bóveda' }) : null,
+      locked ? pw : null,
+      el('h3', { textContent: 'Si Brave no deja leer las contraseñas' }),
+      el('p', { textContent: '1. En Brave abre ' + addr + ' y usa «Exportar contraseñas». Guarda el archivo en Descargas.' }),
+      el('p', { textContent: '2. Vuelve aquí y pulsa Importar en «Contraseñas desde CSV». El CSV se sobrescribe y se borra al terminar.' }),
+      errBox(),
+      el('div', { class: 'actions' },
+        btn('Copiar ' + addr, () => navigator.clipboard && navigator.clipboard.writeText(addr)),
+        btn('Importar todo', () => go('all'), 'primary'))];
+  }
+
+  // ---------- menú ⋮: se dibuja en la burbuja (encima de la página), no dentro de la barra ----------
+  function closeMenu() {}
+  $('more').addEventListener('mousedown', (e) => e.stopPropagation());
+  $('more').addEventListener('click', () => send({ t: 'menu-toggle' }));
+  document.addEventListener('mousedown', () => send({ t: 'toolbar-click' }));
+
+  // ---------- ventana: arrastrar desde la zona de pestañas, botones propios ----------
+  const isDragArea = (t) => t.id === 'tabs' || t.id === 'top' || t.classList.contains('drag');
+  $('top').addEventListener('mousedown', (e) => {
+    if (e.button === 0 && isDragArea(e.target)) {
+      if (e.detail === 2) send({ t: 'win-max' }); else send({ t: 'win-drag' });
+    }
+  });
+  $('wmin').onclick = () => send({ t: 'win-min' });
+  $('wmax').onclick = () => send({ t: 'win-max' });
+  $('wclose').onclick = () => send({ t: 'win-close' });
+  for (const [id, dir] of [['grip-n', 'North'], ['grip-nw', 'NorthWest'], ['grip-ne', 'NorthEast']]) {
+    $(id).addEventListener('mousedown', (e) => { if (e.button === 0 && !S.maximized) { e.preventDefault(); send({ t: 'win-resize', dir }); } });
+  }
+
+  // ---------- navegación y sugerencias ----------
+  $('back').onclick = () => send({ t: 'back' });
+  $('fwd').onclick = () => send({ t: 'forward' });
+  $('reload').onclick = () => send({ t: 'reload' });
+  $('key').onclick = () => send({ t: 'key-click' });
+  $('dl').onclick = () => send({ t: 'open-panel', name: 'downloads' });
+  $('star').onclick = () => send({ t: 'bm-toggle' });
+  const addr = $('addr');
+  const hideSug = () => { sug = []; sel = 0; send({ t: 'suggest-hide' }); };
+  addr.addEventListener('focus', () => { editingAddr = true; addr.select(); });
+  addr.addEventListener('blur', () => { editingAddr = false; setTimeout(hideSug, 150); render(); });
+  addr.addEventListener('input', () => {
+    const r = addr.getBoundingClientRect();
+    send({ t: 'suggest', q: addr.value, x: r.left, w: Math.max(r.width, 320) });
+  });
+  addr.addEventListener('keydown', (e) => {
+    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && sug.length) {
+      e.preventDefault();
+      sel = (sel + (e.key === 'ArrowDown' ? 1 : -1) + sug.length) % sug.length;
+      send({ t: 'suggest-sel', sel });
+    }
+    if (e.key === 'Enter' && addr.value.trim()) {
+      const url = sug.length ? sug[sel].url : addr.value.trim();
+      hideSug();
+      send({ t: 'navigate', url });
+      addr.blur();
+    }
+    if (e.key === 'Escape') { hideSug(); addr.blur(); }
+  });
+  document.addEventListener('keydown', (e) => {
+    const k = (e.key || '').toLowerCase();
+    if (e.key === 'Escape' && panelName) closePanel();
+    if (e.ctrlKey && k === 't') { e.preventDefault(); send({ t: 'new-tab' }); }
+    if (e.ctrlKey && k === 'w') { e.preventDefault(); send({ t: 'key', k: 'w' }); }
+    if (e.ctrlKey && k === 'l') { e.preventDefault(); addr.focus(); }
+    if (e.ctrlKey && k === 'h') { e.preventDefault(); openPanel('history'); }
+    if (e.ctrlKey && k === 'j') { e.preventDefault(); openPanel('downloads'); }
+    if (e.key === 'F5') { e.preventDefault(); send({ t: 'reload' }); }
+  });
+  $('overlay').addEventListener('mousedown', (e) => { if (e.target === $('overlay')) closePanel(); });
+
+  // ---------- API llamada desde Rust ----------
+  window.ui = {
+    render(state) { S = state; render(); },
+    focusAddress() { addr.focus(); addr.select(); },
+    openPanel,
+    suggestions(items) { sug = items; sel = 0; },
+    result(r) {
+      if (!r.ok) return showErr(r.error);
+      showErr('');
+      if (r.action === 'add' || r.action === 'delete') send({ t: 'vault-list' });
+      if (r.action === 'settings') { const f = $('flash'); if (f && f._flash) f._flash(); }
+    },
+    importResult(r) {
+      const s = $('imp-' + r.kind); if (!s) return;
+      s.className = r.ok ? 'sub' : 'err';
+      s.textContent = (r.ok ? '✓ ' : '') + r.msg;
+    },
+    vaultList(items) {
+      const list = $('pwlist'); if (!list) return;
+      list.replaceChildren(...(items.length ? items.map((it) => el('li', {},
+        el('div', { class: 'info' }, el('div', { textContent: it.user || '(sin usuario)' }), el('div', { class: 'sub', textContent: it.origin }), el('span', { class: 'sub' })),
+        el('button', { textContent: 'Ver', on: { click: () => send({ t: 'vault-reveal', origin: it.origin, user: it.user }) } }),
+        el('button', { class: 'del', textContent: 'Borrar', on: { click: () => { if (confirm('¿Borrar la contraseña de ' + it.user + ' en ' + it.origin + '?')) send({ t: 'vault-delete', origin: it.origin, user: it.user }); } } })))
+        : [el('li', {}, el('span', { class: 'sub', textContent: 'La bóveda está vacía.' }))]));
+      list._items = items;
+    },
+    reveal(origin, user, pass) {
+      const list = $('pwlist'); if (!list || !list._items) return;
+      const i = list._items.findIndex((it) => it.origin === origin && it.user === user);
+      const span = list.children[i] && list.children[i].querySelector('.info > span');
+      if (!span) return;
+      span.replaceChildren(el('code', { class: 'pw', textContent: pass }));
+      setTimeout(() => span.replaceChildren(), 15000);
+    },
+    historyList(items) {
+      const box = $('hist'); if (!box) return;
+      if (!items.length) return box.replaceChildren(el('p', { textContent: 'Sin resultados.', style: 'margin-top:12px' }));
+      const today = new Date(); today.setHours(0, 0, 0, 0);
+      const dayName = (d) => {
+        const diff = Math.round((today - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 86400000);
+        return diff === 0 ? 'Hoy' : diff === 1 ? 'Ayer' : d.toLocaleDateString('es-CL', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+      };
+      const out = []; let lastDay = '', ul = null;
+      for (const it of items) {
+        const d = new Date(it.ts * 1000), day = dayName(d);
+        if (day !== lastDay) { lastDay = day; out.push(el('div', { class: 'day', textContent: day })); ul = el('ul', { class: 'list' }); out.push(ul); }
+        const li = el('li', { class: 'click', title: it.url + (it.count > 1 ? '\nVisitas: ' + it.count : ''),
+          on: { click: () => { send({ t: 'open-url', url: it.url }); closePanel(); }, auxclick: (e) => { if (e.button === 1) send({ t: 'open-url', url: it.url, newTab: true }); } } },
+          el('span', { class: 'time', textContent: d.toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' }) }),
+          el('div', { class: 'info' }, el('div', { textContent: it.title || it.url }), el('div', { class: 'sub', textContent: it.url })),
+          el('button', { class: 'del', textContent: '×', title: 'Quitar del historial', on: { click: (e) => { e.stopPropagation(); send({ t: 'history-remove', url: it.url }); li.remove(); } } }));
+        ul.append(li);
+      }
+      box.replaceChildren(...out);
+    },
+  };
+  send({ t: 'ready' });
+})();
+</script>
+</body>
+</html>

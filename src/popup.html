@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<style>
+  :root {
+    --bg: #ffffff; --fg: #111827; --muted: #6b7280; --border: #cbd5e1; --hover: #eef2f7; --sel: #dbe7fd;
+    --input: #ffffff; --accent: #2563eb; --accent-fg: #ffffff; --danger: #dc2626; --ok: #16a34a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #26292e; --fg: #e5e7eb; --muted: #9ca3af; --border: #44474f; --hover: #33363d; --sel: #2c3e5f;
+      --input: #16181b; --accent: #3b82f6; --accent-fg: #ffffff; --danger: #f87171; --ok: #4ade80;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--fg); overflow: hidden;
+    font: 13px/1.35 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif; }
+  #root { border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .card { padding: 14px 16px 14px; }
+  .head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .head h1 { flex: 1; margin: 0; font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .x { width: 26px; height: 26px; border: 0; background: none; color: var(--muted); font-size: 18px; border-radius: 6px; cursor: pointer; }
+  .x:hover { background: var(--hover); color: var(--fg); }
+  p { margin: 0 0 8px; color: var(--muted); }
+  b { color: var(--fg); font-weight: 600; }
+  input { width: 100%; margin-top: 6px; font: inherit; color: var(--fg); background: var(--input);
+    border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; outline: none; }
+  input:focus { border-color: var(--accent); }
+  .actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 12px; }
+  .actions .link { margin-right: auto; }
+  button.btn { font: inherit; color: var(--fg); background: none; border: 1px solid var(--border); border-radius: 8px; padding: 6px 14px; cursor: pointer; }
+  button.btn:hover { background: var(--hover); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+  button.primary:hover { background: var(--accent); filter: brightness(1.1); }
+  .link { font: inherit; background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; }
+  .err { color: var(--danger); min-height: 0; margin-top: 6px; }
+  .err:empty { display: none; }
+  .acc { display: flex; align-items: center; gap: 10px; padding: 8px 6px; border-radius: 8px; }
+  .acc:hover { background: var(--hover); }
+  .acc .who { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .avatar { width: 28px; height: 28px; border-radius: 50%; background: var(--sel); display: grid; place-items: center; font-weight: 600; flex: none; }
+  .ok { color: var(--ok); font-weight: 600; }
+  /* sugerencias */
+  .sug { padding: 4px 0; }
+  .sug .it { display: flex; align-items: center; gap: 10px; height: 34px; padding: 0 12px; cursor: default; }
+  .sug .it.sel, .sug .it:hover { background: var(--sel); }
+  .sug .ic { width: 18px; text-align: center; color: var(--muted); flex: none; }
+  .sug .tt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sug .uu { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 60px; }
+  /* menú ⋮ */
+  .menu { display: flex; flex-direction: column; padding: 4px; }
+  .mi { display: flex; justify-content: space-between; gap: 16px; text-align: left; font: inherit; color: var(--fg);
+    background: none; border: 0; border-radius: 6px; padding: 8px 12px; cursor: pointer; }
+  .mi:hover { background: var(--hover); }
+  .mi .hint { color: var(--muted); font-size: 12px; }
+  .menu hr { border: 0; border-top: 1px solid var(--border); margin: 4px 0; width: 100%; }
+  .bar { height: 4px; background: var(--hover); border-radius: 2px; overflow: hidden; margin-top: 8px; }
+  .bar i { display: block; height: 100%; width: 35%; background: var(--accent); animation: slide 1.2s infinite ease-in-out; }
+  @keyframes slide { from { transform: translateX(-100%) } to { transform: translateX(300%) } }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+(() => {
+  const send = (m) => window.ipc.postMessage(JSON.stringify(m));
+  const root = document.getElementById('root');
+  const el = (tag, props = {}, ...kids) => {
+    const n = document.createElement(tag);
+    for (const [k, v] of Object.entries(props)) {
+      if (k === 'on') for (const [ev, fn] of Object.entries(v)) n.addEventListener(ev, fn);
+      else if (k === 'class') n.className = v;
+      else n[k] = v;
+    }
+    for (const kid of kids) if (kid != null) n.append(kid);
+    return n;
+  };
+  const host = (o) => { try { return new URL(o).host; } catch (_) { return o || ''; } };
+  const close = () => send({ t: 'pop-close' });
+  const btn = (text, fn, primary) => el('button', { class: 'btn' + (primary ? ' primary' : ''), textContent: text, on: { click: fn } });
+  const pw = (ph, onEnter) => el('input', { type: 'password', placeholder: ph, autocomplete: 'off', on: { keydown: (e) => { if (e.key === 'Enter') onEnter(); } } });
+  const head = (title) => el('div', { class: 'head' }, el('h1', { textContent: title }), el('button', { class: 'x', textContent: '×', title: 'Cerrar (Esc)', on: { click: close } }));
+  const err = () => el('div', { class: 'err', id: 'err' });
+  let mode = null, timer = 0, sugItems = [];
+
+  function report() {
+    // setTimeout y no requestAnimationFrame: la burbuja está oculta y rAF no corre en vistas ocultas.
+    setTimeout(() => send({ t: 'pop-size', h: Math.ceil(root.getBoundingClientRect().height) }), 0);
+  }
+
+  const views = {
+    suggest(s) {
+      sugItems = s.items || [];
+      const icon = { s: '🔍', b: '★', h: '🕘' };
+      return [el('div', { class: 'sug' }, ...sugItems.map((it, i) => el('div', {
+        class: 'it' + (i === (s.sel || 0) ? ' sel' : ''),
+        on: { mousedown: (e) => { e.preventDefault(); send({ t: 'navigate', url: it.url }); } },
+      },
+      el('span', { class: 'ic', textContent: icon[it.kind] || '•' }),
+      el('span', { class: 'tt', textContent: it.title || it.url }),
+      it.kind === 's' ? null : el('span', { class: 'uu', textContent: '— ' + it.url }))))];
+    },
+
+    fill(s) {
+      const kids = [head('🔑 Iniciar sesión en ' + host(s.origin))];
+      if (!s.creds.length) {
+        kids.push(el('p', { textContent: 'No hay contraseñas guardadas para este sitio. Se ofrecerá guardarla cuando inicies sesión.' }));
+      } else {
+        kids.push(...s.creds.map((u) => el('div', { class: 'acc' },
+          el('span', { class: 'avatar', textContent: (u || '?').slice(0, 1).toUpperCase() }),
+          el('span', { class: 'who', textContent: u || '(sin usuario)' }),
+          btn('Rellenar', () => send({ t: 'fill', user: u }), true))));
+      }
+      kids.push(el('div', { class: 'actions' },
+        el('button', { class: 'link', textContent: 'Administrar contraseñas', on: { click: () => send({ t: 'open-panel', name: 'passwords' }) } })));
+      return kids;
+    },
+
+    unlock(s) {
+      const a = pw(s.create ? 'Contraseña maestra (mínimo 8)' : 'Contraseña maestra', go);
+      const b = s.create ? pw('Repítela', go) : null;
+      function go() {
+        if (b && a.value !== b.value) return showErr('Las contraseñas no coinciden');
+        send({ t: s.create ? 'vault-create' : 'vault-unlock', pw: a.value, after: s.after || '' });
+        a.value = ''; if (b) b.value = '';
+      }
+      return [head(s.create ? '🔑 Crear bóveda de contraseñas' : '🔑 Bóveda bloqueada'),
+        el('p', { textContent: s.create
+          ? 'Tus contraseñas quedan cifradas en este PC (Argon2id + AES-256-GCM + DPAPI). Si olvidas la maestra no se pueden recuperar.'
+          : (s.after === 'fill' && s.origin && s.origin !== 'null' ? 'Desbloquéala para rellenar tu cuenta de ' + host(s.origin) + '.' : 'Desbloquéala para continuar.') }),
+        a, b, err(),
+        el('div', { class: 'actions' }, btn('Ahora no', close), btn(s.create ? 'Crear' : 'Desbloquear', go, true))];
+    },
+
+    save(s) {
+      const needs = s.vault !== 'unlocked';
+      const a = needs ? pw(s.vault === 'none' ? 'Crea una contraseña maestra (mínimo 8)' : 'Contraseña maestra', go) : null;
+      const b = s.vault === 'none' ? pw('Repítela', go) : null;
+      function go() {
+        if (b && a.value !== b.value) return showErr('Las contraseñas no coinciden');
+        send({ t: 'save-login', accept: true, pw: a ? a.value : '' });
+        if (a) a.value = ''; if (b) b.value = '';
+      }
+      const p = el('p', {}, '¿Guardar la contraseña de ', el('b', { textContent: s.user || '(sin usuario)' }), ' para ', el('b', { textContent: host(s.origin) }), '?');
+      return [head('🔑 Guardar contraseña'), p, a, b, err(),
+        el('div', { class: 'actions' }, btn('Ahora no', () => send({ t: 'save-login', accept: false })), btn('Guardar', go, true))];
+    },
+
+    download(s) {
+      timer = setTimeout(() => { if (mode === 'download') close(); }, 5000);
+      return [head('⤓ Descarga iniciada'), el('p', {}, el('b', { textContent: s.name })),
+        el('div', { class: 'bar' }, el('i')),
+        el('div', { class: 'actions' }, el('button', { class: 'link', textContent: 'Ver descargas (Ctrl+J)', on: { click: () => send({ t: 'open-panel', name: 'downloads' }) } }))];
+    },
+
+    menu(s) {
+      const item = (text, hint, msg) => el('button', { class: 'mi', on: { click: () => { send(msg); if (msg.t !== 'open-panel') close(); } } },
+        el('span', { textContent: text }), hint ? el('span', { class: 'hint', textContent: hint }) : null);
+      return [el('div', { class: 'menu' },
+        item('Contraseñas', '', { t: 'open-panel', name: 'passwords' }),
+        item('Historial', 'Ctrl+H', { t: 'open-panel', name: 'history' }),
+        item('Descargas', 'Ctrl+J', { t: 'open-panel', name: 'downloads' }),
+        item('Marcadores', '', { t: 'open-panel', name: 'bookmarks' }),
+        el('hr'),
+        item('Importar desde Brave', '', { t: 'open-panel', name: 'import' }),
+        item('Configuración', '', { t: 'open-panel', name: 'settings' }),
+        s.vault === 'unlocked' ? item('Bloquear bóveda', '', { t: 'vault-lock' }) : null)];
+    },
+
+    info(s) {
+      timer = setTimeout(() => { if (mode === 'info') close(); }, 2500);
+      return [el('div', { class: 'head' }, el('h1', { class: 'ok', textContent: '✓ ' + s.text }), el('button', { class: 'x', textContent: '×', on: { click: close } }))];
+    },
+  };
+
+  function showErr(m) { const e = document.getElementById('err'); if (e) { e.textContent = m || ''; report(); } }
+
+  window.pop = {
+    show(s) {
+      clearTimeout(timer);
+      mode = s.mode;
+      const kids = (views[s.mode] || (() => []))(s);
+      root.replaceChildren(s.mode === 'suggest' || s.mode === 'menu' ? kids[0] : el('div', { class: 'card' }, ...kids));
+      report();
+      const first = root.querySelector('input');
+      if (first) setTimeout(() => first.focus(), 30);
+    },
+    focusInput() { const i = root.querySelector('input'); if (i) i.focus(); },
+    select(i) {
+      root.querySelectorAll('.sug .it').forEach((n, k) => n.classList.toggle('sel', k === i));
+    },
+    result(r) { if (!r.ok) showErr(r.error); },
+    accent(name) { applyAccent(name); },
+  };
+  const ACCENTS = { blue: ['#2563eb', '#3b82f6'], green: ['#16a34a', '#22c55e'], purple: ['#7c3aed', '#a78bfa'], orange: ['#ea580c', '#fb923c'], pink: ['#db2777', '#f472b6'] };
+  const dark = matchMedia('(prefers-color-scheme: dark)');
+  let accentName = 'blue';
+  function applyAccent(name) {
+    accentName = ACCENTS[name] ? name : 'blue';
+    const [light, dk] = ACCENTS[accentName];
+    document.documentElement.style.setProperty('--accent', dark.matches ? dk : light);
+    document.documentElement.style.setProperty('--sel', `color-mix(in srgb, ${dark.matches ? dk : light} ${dark.matches ? 28 : 16}%, var(--bg))`);
+  }
+  dark.addEventListener('change', () => applyAccent(accentName));
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && mode !== 'suggest') close(); });
+})();
+</script>
+</body>
+</html>
