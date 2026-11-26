@@ -665,6 +665,7 @@ impl App {
                 self.tabs[i].title = title.clone();
                 let url = self.tabs[i].url.clone();
                 self.history.set_title(&url, &title);
+                self.fix_bookmark_title(&url, &title);
                 if i == self.active {
                     self.update_title();
                 }
@@ -754,7 +755,18 @@ impl App {
             }
         }
         match v["t"].as_str().unwrap_or("") {
-            "field" => {}
+            "field" => {
+                // Bóveda bloqueada: la clave maestra se pide al hacer clic en el usuario o la contraseña.
+                if v["click"].as_bool() == Some(true)
+                    && is_active
+                    && self.vault.exists()
+                    && !self.vault.is_unlocked()
+                    && !self.dismissed.contains(&origin)
+                    && self.popup.kind.is_none()
+                {
+                    self.login_popup(true);
+                }
+            }
             "state" => {
                 if let Some(i) = self.tab_idx(tab) {
                     self.tabs[i].scroll_y = v["y"].as_f64().unwrap_or(0.0).max(0.0);
@@ -796,7 +808,8 @@ impl App {
                 if self.popup.kind.is_some() {
                     return;
                 }
-                if !self.vault.is_unlocked() || !self.creds_for(&origin).is_empty() {
+                // Bloqueada: no se pide la clave al entrar; espera el clic en un campo ("field").
+                if self.vault.is_unlocked() && !self.creds_for(&origin).is_empty() {
                     self.login_popup(false);
                 }
             }
@@ -1343,14 +1356,39 @@ impl App {
         if url.is_empty() || url == NEW_TAB {
             return;
         }
-        if self.bookmarks.iter().any(|b| b.url == url) {
-            self.bookmarks.retain(|b| b.url != url);
+        let key = bm_key(&url);
+        if self.is_bookmarked(&url) {
+            self.bookmarks.retain(|b| bm_key(&b.url) != key);
         } else {
             let title = self.tabs[self.active].title.clone();
+            let url = clean_url(&url);
             self.bookmarks.push(Bookmark { title: if title.is_empty() { url.clone() } else { title }, url });
         }
         store::save(&self.paths.bookmarks, &self.bookmarks);
         self.render();
+    }
+
+    fn is_bookmarked(&self, url: &str) -> bool {
+        let key = bm_key(url);
+        self.bookmarks.iter().any(|b| bm_key(&b.url) == key)
+    }
+
+    /// Marcador guardado mientras la página cargaba (título = URL): toma el título real cuando llega.
+    fn fix_bookmark_title(&mut self, url: &str, title: &str) {
+        if title.is_empty() {
+            return;
+        }
+        let key = bm_key(url);
+        let mut changed = false;
+        for b in self.bookmarks.iter_mut().filter(|b| bm_key(&b.url) == key) {
+            if b.title == b.url || b.title.is_empty() || !b.title.contains(' ') && b.url.contains(b.title.as_str()) {
+                b.title = title.to_string();
+                changed = true;
+            }
+        }
+        if changed {
+            store::save(&self.paths.bookmarks, &self.bookmarks);
+        }
     }
 
     fn apply_theme(&self) {
@@ -1412,7 +1450,7 @@ impl App {
         let state = json!({
             "tabs": tabs,
             "url": if tab.url == NEW_TAB { String::new() } else { url.clone() },
-            "bookmarked": self.bookmarks.iter().any(|b| b.url == url),
+            "bookmarked": self.is_bookmarked(&url),
             "bookmarks": self.bookmarks.iter().map(|b| json!({ "title": b.title, "url": b.url, "icon": self.favicons.get(&b.url) })).collect::<Vec<_>>(),
             "vault": self.vault_state(),
             "creds": self.creds_for(&origin),
@@ -1584,6 +1622,37 @@ fn origin_of(u: &str) -> String {
     url::Url::parse(u).map(|u| u.origin().ascii_serialization()).unwrap_or_else(|_| "null".into())
 }
 
+/// Parámetros de rastreo o temporales que algunos sitios agregan y quitan solos (YouTube pone
+/// `themeRefresh=1` mientras carga): no hacen que la página sea otra.
+fn noise_param(k: &str) -> bool {
+    k.starts_with("utm_") || matches!(k, "themeRefresh" | "fbclid" | "gclid" | "msclkid" | "si" | "igshid" | "ref_src")
+}
+
+/// URL sin #fragmento ni parámetros de ruido: la que se guarda como marcador.
+fn clean_url(u: &str) -> String {
+    let Ok(mut p) = url::Url::parse(u) else { return u.to_string() };
+    p.set_fragment(None);
+    if p.query().is_some() {
+        let keep: Vec<(String, String)> = p.query_pairs().filter(|(k, _)| !noise_param(k)).map(|(k, v)| (k.into(), v.into())).collect();
+        if keep.is_empty() {
+            p.set_query(None);
+        } else {
+            p.query_pairs_mut().clear().extend_pairs(keep);
+        }
+    }
+    p.to_string()
+}
+
+/// Clave para decidir si dos URLs son el mismo marcador: además ignora "www." y la "/" final.
+fn bm_key(u: &str) -> String {
+    let c = clean_url(u);
+    let Ok(p) = url::Url::parse(&c) else { return c };
+    let host = p.host_str().unwrap_or("").trim_start_matches("www.").to_ascii_lowercase();
+    let q = p.query().map(|q| format!("?{q}")).unwrap_or_default();
+    let port = p.port().map(|n| format!(":{n}")).unwrap_or_default();
+    format!("{}://{}{}{}{}", p.scheme(), host, port, p.path().trim_end_matches('/'), q)
+}
+
 fn take_str(v: &mut Value, k: &str) -> String {
     match v.get_mut(k) {
         Some(Value::String(s)) => std::mem::take(s),
@@ -1609,4 +1678,21 @@ fn normalize(input: &str, search: &str) -> String {
     }
     let q: String = url::form_urlencoded::byte_serialize(s.as_bytes()).collect();
     search.replace("%s", &q)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bookmark_keys() {
+        let yt = "https://www.youtube.com/results?search_query=rust";
+        assert_eq!(bm_key(yt), bm_key("https://www.youtube.com/results?search_query=rust&themeRefresh=1"));
+        assert_eq!(clean_url("https://www.youtube.com/results?search_query=rust&themeRefresh=1"), yt);
+        assert_eq!(bm_key("https://github.com/"), bm_key("https://www.github.com"));
+        assert_eq!(bm_key("https://a.com/x#top"), bm_key("https://a.com/x/?utm_source=t"));
+        assert_ne!(bm_key("https://www.youtube.com/watch?v=1"), bm_key("https://www.youtube.com/watch?v=2"));
+        assert_ne!(bm_key("http://localhost:3000/"), bm_key("http://localhost:8080/"));
+        assert_eq!(clean_url("https://a.com/?utm_source=x"), "https://a.com/");
+    }
 }

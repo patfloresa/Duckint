@@ -98,9 +98,15 @@
   // Posición del campo en la página (px CSS = px lógicos de la ventana), para poner la burbuja al lado.
   const rectOf = (el) => { if (!el) return null; const r = el.getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }; };
   // Al enfocar un campo de login se actualiza la posición (la página pudo moverse).
+  const isLoginField = (t) => !!(t && t.tagName === 'INPUT' && (t.type === 'password' || t === userOnlyField() ||
+    (isUserInput(t) && pwFields().some((p) => userFieldFor(p) === t))));
   document.addEventListener('focusin', (e) => {
-    const t = e.target;
-    if (t && t.tagName === 'INPUT' && (t.type === 'password' || t === userOnlyField())) post({ t: 'field', r: rectOf(t) });
+    if (isLoginField(e.target)) post({ t: 'field', r: rectOf(e.target) });
+  }, true);
+  // Clic del usuario en un campo de login: con la bóveda bloqueada, recién ahí se pide la clave maestra
+  // (no al cargar la página ni por el autofocus del sitio).
+  document.addEventListener('pointerdown', (e) => {
+    if (e.isTrusted && isLoginField(e.target)) post({ t: 'field', r: rectOf(e.target), click: true });
   }, true);
 
   // Aviso de formulario de login: una vez en el paso del usuario y otra al aparecer la contraseña
