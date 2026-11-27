@@ -45,6 +45,8 @@ pub struct Settings {
     pub suspend_minutes: u64,
     /// Minutos sin uso antes de bloquear la bóveda.
     pub autolock_minutes: u64,
+    /// Bloqueo de anuncios y rastreadores (motor adblock de Brave con EasyList + EasyPrivacy).
+    pub adblock: bool,
 }
 
 impl Default for Settings {
@@ -56,6 +58,7 @@ impl Default for Settings {
             accent: "blue".into(),
             suspend_minutes: 10,
             autolock_minutes: 15,
+            adblock: false,
         }
     }
 }

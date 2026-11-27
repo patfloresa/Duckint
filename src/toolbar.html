@@ -30,7 +30,9 @@
     background: var(--tab); border-radius: 8px 8px 0 0; cursor: default; }
   .tab.active { background: var(--tab-active); }
   .tab.pinned { flex: 0 0 auto; min-width: 0; }
-  .tab.dragging { position: relative; z-index: 2; opacity: .9; box-shadow: 0 2px 8px rgba(0,0,0,.25); pointer-events: none; }
+  .tab.dragging, .tab.settling { position: relative; z-index: 2; box-shadow: 0 2px 10px rgba(0,0,0,.28); pointer-events: none; }
+  .tab.shifting { transition: transform .15s ease; }
+  .tab.settling { transition: transform .13s ease-out; }
   body.tabdrag, body.tabdrag * { cursor: grabbing !important; }
   .fav { width: 16px; height: 16px; flex: none; border-radius: 3px; object-fit: contain; }
   .fav.l { display: inline-grid; place-items: center; font-size: 10px; font-weight: 600; background: var(--tab); color: var(--muted); }
@@ -52,6 +54,10 @@
     background: color-mix(in srgb, currentColor 8%, transparent); transition: background .15s, color .15s; }
   #winctl button:hover { background: color-mix(in srgb, currentColor 18%, transparent); }
   #winctl #wclose:hover { background: #e5484d; color: #fff; }
+  #priv { flex: none; align-self: center; margin: 0 8px; padding: 3px 10px; border-radius: 12px; font-size: 12px; font-weight: 600;
+    background: #4c1d95; color: #ede9fe; }
+  #priv[hidden], #zoom[hidden] { display: none; }
+  #nav > #zoom { font-size: 12px; padding: 0 8px; border: 1px solid var(--border); border-radius: 12px; height: 24px; }
   .grip { position: fixed; top: 0; height: 4px; z-index: 10; }
   #grip-n { left: 8px; right: 8px; cursor: ns-resize; }
   #grip-nw { left: 0; width: 8px; cursor: nwse-resize; }
@@ -121,6 +127,7 @@
 <div class="grip" id="grip-nw"></div><div class="grip" id="grip-n"></div><div class="grip" id="grip-ne"></div>
 <div id="top">
   <div id="tabs"></div>
+  <div id="priv" hidden title="Ventana privada: no guarda historial, sesión, cookies ni caché">🕶 Privada</div>
   <div id="winctl">
     <button id="wmin" title="Minimizar">&#xE921;</button>
     <button id="wmax" title="Maximizar">&#xE922;</button>
@@ -132,6 +139,7 @@
   <button id="fwd" title="Adelante (Alt+→)">&#8594;</button>
   <button id="reload" title="Recargar (F5)">&#8635;</button>
   <input id="addr" spellcheck="false" autocomplete="off" placeholder="Busca o escribe una dirección">
+  <button id="zoom" title="Restablecer el zoom (Ctrl+0)" hidden></button>
   <button id="key" title="Contraseñas">&#128273;</button>
   <button id="dl" title="Descargas (Ctrl+J)">&#10515;<span class="badge" id="dlcount"></span></button>
   <button id="star" title="Agregar a marcadores">&#9734;</button>
@@ -175,10 +183,34 @@
 
   // ---------- render ----------
   // ---------- arrastrar pestañas para reordenarlas ----------
-  // Se mueve el elemento en el DOM al cruzar la mitad de su vecina; al soltar se avisa la posición final.
-  let drag = null, pendingRender = false;
+  // La pestaña sigue al cursor (transform) y las vecinas se corren animadas para dejarle el hueco.
+  // El DOM no cambia hasta soltar: entonces la pestaña se desliza a su lugar y se avisa la posición final.
+  let drag = null, pendingRender = false, settling = false;
   function startTabDrag(e, id) {
-    drag = { id, node: e.currentTarget, startX: e.clientX, active: false };
+    drag = { id, node: e.currentTarget, startX: e.clientX, active: false, to: -1 };
+  }
+  function beginDrag() {
+    const tabs = [...$('tabs').querySelectorAll('.tab')];
+    drag.tabs = tabs;
+    drag.from = drag.to = tabs.indexOf(drag.node);
+    drag.rects = tabs.map((t) => t.getBoundingClientRect());
+    const r = drag.rects[drag.from];
+    drag.gap = tabs.length > 1 ? Math.max(0, (drag.rects[1].left - drag.rects[0].right)) : 0;
+    drag.slot = r.width + drag.gap; // lo que se corre cada vecina
+    drag.minDx = drag.rects[0].left - r.left;
+    drag.maxDx = drag.rects[tabs.length - 1].right - r.right;
+    for (const t of tabs) if (t !== drag.node) t.classList.add('shifting');
+    drag.node.classList.add('dragging');
+    document.body.classList.add('tabdrag');
+    drag.active = true;
+  }
+  // Desplazamiento de la pestaña arrastrada para quedar en el lugar `to`.
+  function slotOffset(to) {
+    const { from, rects, gap } = drag;
+    let off = 0;
+    if (to > from) for (let k = from + 1; k <= to; k++) off += rects[k].width + gap;
+    else for (let k = to; k < from; k++) off -= rects[k].width + gap;
+    return off;
   }
   document.addEventListener('mousemove', (e) => {
     if (!drag) return;
@@ -186,32 +218,56 @@
     if (!drag.node) { drag = null; return; }
     if (!drag.active) {
       if (Math.abs(e.clientX - drag.startX) < 6) return; // umbral: un clic no es arrastre
-      drag.active = true;
-      drag.node.classList.add('dragging');
-      document.body.classList.add('tabdrag');
+      beginDrag();
     }
-    const box = $('tabs');
-    const tabs = [...box.querySelectorAll('.tab')];
-    const i = tabs.indexOf(drag.node);
-    const prev = tabs[i - 1], next = tabs[i + 1];
-    const mid = (n) => { const r = n.getBoundingClientRect(); return r.left + r.width / 2; };
-    if (next && e.clientX > mid(next)) box.insertBefore(next, drag.node);
-    else if (prev && e.clientX < mid(prev)) box.insertBefore(drag.node, prev);
+    const dx = Math.min(drag.maxDx, Math.max(drag.minDx, e.clientX - drag.startX));
+    drag.node.style.transform = `translateX(${dx}px)`;
+    // Lugar nuevo: cuántas vecinas quedaron con su centro a la izquierda del centro de la arrastrada.
+    const r = drag.rects[drag.from];
+    const center = r.left + r.width / 2 + dx;
+    let to = 0;
+    // En el tope (dx limitado) los centros coinciden: hacia la derecha cuenta el empate, hacia la izquierda no.
+    drag.rects.forEach((q, k) => {
+      const c = q.left + q.width / 2;
+      if (k > drag.from ? c <= center : k < drag.from && c < center) to++;
+    });
+    if (to !== drag.to) {
+      drag.to = to;
+      drag.tabs.forEach((t, k) => {
+        if (k === drag.from) return;
+        const shift = drag.from < k && k <= to ? -drag.slot : to <= k && k < drag.from ? drag.slot : 0;
+        t.style.transform = shift ? `translateX(${shift}px)` : '';
+      });
+    }
   });
   document.addEventListener('mouseup', () => {
     if (!drag) return;
     const d = drag; drag = null;
     document.body.classList.remove('tabdrag');
-    if (d.active) {
-      d.node.classList.remove('dragging');
-      const to = [...$('tabs').querySelectorAll('.tab')].indexOf(d.node);
-      send({ t: 'move-tab', id: d.id, to });
-    }
-    if (pendingRender) { pendingRender = false; render(); }
+    if (!d.active) { if (pendingRender) { pendingRender = false; render(); } return; }
+    // La pestaña se desliza a su hueco; recién entonces se reordena el DOM y se avisa.
+    d.node.classList.remove('dragging');
+    d.node.classList.add('settling');
+    drag = d; // slotOffset usa el estado del arrastre
+    const off = slotOffset(d.to);
+    drag = null;
+    d.node.style.transform = `translateX(${off}px)`;
+    settling = true;
+    setTimeout(() => {
+      settling = false;
+      const box = $('tabs');
+      for (const t of d.tabs) { t.classList.remove('shifting', 'settling'); t.style.transform = ''; }
+      if (d.to !== d.from) {
+        const others = d.tabs.filter((t) => t !== d.node);
+        if (d.node.isConnected) box.insertBefore(d.node, others[d.to] || $('newtab'));
+        send({ t: 'move-tab', id: d.id, to: d.to });
+      }
+      if (pendingRender) { pendingRender = false; render(); }
+    }, 140);
   });
 
   function render() {
-    if (drag && drag.active) { pendingRender = true; return; } // no rehacer la barra en pleno arrastre
+    if ((drag && drag.active) || settling) { pendingRender = true; return; } // no rehacer la barra en pleno arrastre
     applyAccent();
     $('tabs').replaceChildren(...S.tabs.map((t) => el('div', {
       id: 'tab-' + t.id,
@@ -230,6 +286,10 @@
     $('wmax').innerHTML = S.maximized ? '&#xE923;' : '&#xE922;';
     $('wmax').title = S.maximized ? 'Restaurar' : 'Maximizar';
 
+    $('priv').hidden = !S.private;
+    const zoom = Math.round((S.zoom || 1) * 100);
+    $('zoom').hidden = zoom === 100;
+    $('zoom').textContent = zoom + ' %';
     if (!editingAddr) $('addr').value = S.url;
     $('star').classList.toggle('on', !!S.bookmarked);
     $('star').innerHTML = S.bookmarked ? '&#9733;' : '&#9734;';
@@ -249,6 +309,16 @@
 
     if (panelName === 'downloads') fillDownloads();
     if (panelName === 'bookmarks') fillBookmarks();
+    if (panelName === 'passwords') fillNeverSave();
+  }
+
+  function fillNeverSave() {
+    const list = $('nslist'); if (!list) return;
+    const sites = S.neverSave || [];
+    list.replaceChildren(...(sites.length ? sites.map((o) => el('li', {},
+      el('div', { class: 'info' }, el('div', { textContent: o })),
+      el('button', { class: 'del', textContent: 'Quitar', on: { click: () => send({ t: 'nosave-remove', origin: o }) } })))
+      : [el('li', {}, el('span', { class: 'sub', textContent: 'Ningún sitio. Se agregan con «Nunca para este sitio» al guardar.' }))]));
   }
 
   // Ícono del sitio (favicon guardado) o su inicial si todavía no hay.
@@ -266,6 +336,7 @@
     $('panel').replaceChildren(...buildPanel(name));
     if (name === 'downloads') fillDownloads();
     if (name === 'bookmarks') fillBookmarks();
+    if (name === 'passwords') fillNeverSave();
     $('overlay').classList.add('open');
     send({ t: 'panel', open: true });
     const first = $('panel').querySelector('input');
@@ -292,7 +363,8 @@
       const pw = el('input', { class: 'full', type: 'password', placeholder: 'Contraseña', autocomplete: 'off' });
       const add = () => { send({ t: 'vault-add', origin: o.value.trim(), user: u.value, pass: pw.value }); pw.value = ''; };
       return [phead('Contraseñas guardadas'), list, el('h3', { textContent: 'Agregar manualmente' }), o, u, pw, errBox(),
-        el('div', { class: 'actions' }, btn('Agregar', add, 'primary'))];
+        el('div', { class: 'actions' }, btn('Agregar', add, 'primary')),
+        el('h3', { textContent: 'Nunca ofrecer guardar en' }), el('ul', { class: 'list', id: 'nslist' })];
     }
     if (name === 'bookmarks') {
       return [phead('Marcadores'), el('ul', { class: 'list', id: 'bmlist' })];
@@ -381,6 +453,13 @@
       el('div', { class: 'row' }, el('label', { textContent: 'Bloquear la bóveda tras' }),
         minutes(s.autolock_minutes, [[5, '5 min'], [15, '15 min'], [30, '30 min'], [60, '1 hora']], (v) => { s.autolock_minutes = v; })),
       ...buildPrivacy(),
+      el('h3', { textContent: 'Bloqueo de anuncios' }),
+      el('div', { class: 'row' }, el('label', { textContent: 'Bloquear anuncios y rastreadores (EasyList + EasyPrivacy, se actualizan solas cada 4 días)' }),
+        el('input', { type: 'checkbox', checked: !!s.adblock, on: { change: (e) => { s.adblock = e.target.checked; save(); } } })),
+      el('h3', { textContent: 'Navegador predeterminado' }),
+      el('p', { textContent: 'Windows no deja que un programa se ponga solo como predeterminado: Duckint se registra y abre la configuración de Windows para que lo elijas.', style: 'margin-top:6px' }),
+      el('div', { class: 'actions', style: 'justify-content:flex-start;margin-top:0' }, btn('Registrar Duckint como navegador', () => send({ t: 'default-browser' }))),
+      el('div', { class: 'sub', id: 'defmsg', style: 'margin-top:6px' }),
       errBox()].concat([el('span', { hidden: true, _flash: flash, id: 'flash' })]);
   }
 
@@ -450,7 +529,7 @@
   document.addEventListener('mousedown', () => send({ t: 'toolbar-click' }));
 
   // ---------- ventana: arrastrar desde la zona de pestañas, botones propios ----------
-  const isDragArea = (t) => t.id === 'tabs' || t.id === 'top' || t.classList.contains('drag');
+  const isDragArea = (t) => t.id === 'tabs' || t.id === 'top' || t.id === 'priv' || t.classList.contains('drag');
   $('top').addEventListener('mousedown', (e) => {
     if (e.button === 0 && isDragArea(e.target)) {
       if (e.detail === 2) send({ t: 'win-max' }); else send({ t: 'win-drag' });
@@ -468,6 +547,7 @@
   $('fwd').onclick = () => send({ t: 'forward' });
   $('reload').onclick = () => send({ t: 'reload' });
   $('key').onclick = () => send({ t: 'key-click' });
+  $('zoom').onclick = () => send({ t: 'zoom-reset' });
   $('dl').onclick = () => send({ t: 'open-panel', name: 'downloads' });
   $('star').onclick = () => send({ t: 'bm-toggle' });
   const addr = $('addr');
@@ -500,6 +580,13 @@
     if (e.ctrlKey && k === 'l') { e.preventDefault(); addr.focus(); }
     if (e.ctrlKey && k === 'h') { e.preventDefault(); openPanel('history'); }
     if (e.ctrlKey && k === 'j') { e.preventDefault(); openPanel('downloads'); }
+    if (e.ctrlKey && !e.shiftKey && k === 'f') { e.preventDefault(); send({ t: 'find-open' }); }
+    if (e.ctrlKey && e.shiftKey && k === 'n') { e.preventDefault(); send({ t: 'private' }); }
+    // Zoom de la página con el foco en la barra (en la página lo maneja WebView2).
+    if (e.ctrlKey && !e.altKey && ['+', '=', '-', '0'].includes(e.key) && e.target !== addr) {
+      e.preventDefault();
+      send({ t: 'zoom-step', d: e.key === '0' ? 0 : e.key === '-' ? -1 : 1 });
+    }
     if (e.key === 'F5') { e.preventDefault(); send({ t: 'reload' }); }
   });
   $('overlay').addEventListener('mousedown', (e) => { if (e.target === $('overlay')) closePanel(); });
@@ -513,6 +600,12 @@
     result(r) {
       const cm = r.action === 'clear-data' && $('clear-msg');
       if (cm) cm.textContent = r.ok ? '✓ Datos borrados' : '';
+      if (r.action === 'default') {
+        const m = $('defmsg'); if (!m) return;
+        m.className = r.ok ? 'sub' : 'err';
+        m.textContent = r.ok ? '✓ Registrado. En la ventana de Windows que se abrió, elige Duckint para HTTP y HTTPS.' : r.error;
+        return;
+      }
       if (!r.ok) return showErr(r.error);
       showErr('');
       if (r.action === 'add' || r.action === 'delete') send({ t: 'vault-list' });

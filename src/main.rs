@@ -5,11 +5,14 @@
 //   descargas propias (downloads.rs), marcadores/sesión/configuración (store.rs).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod adblock;
+mod defaults;
 mod downloads;
 mod favicons;
 mod guard;
 mod history;
 mod import;
+mod instance;
 mod store;
 mod vault;
 
@@ -59,6 +62,14 @@ enum UserEvent {
     BraveIcons { found: HashMap<String, Vec<u8>>, tried: HashSet<String> },
     /// Fin de ClearBrowsingData del perfil de WebView2.
     Cleared(Result<(), String>),
+    /// Cambió el zoom de una pestaña (Ctrl+rueda, Ctrl+±, o lo fijó el navegador).
+    Zoom { tab: u64, factor: f64 },
+    /// URLs que llegan de otra ejecución de Duckint (p. ej. enlace abierto desde otra aplicación).
+    External(Vec<String>),
+    /// Terminó la descarga de las listas de bloqueo.
+    AdblockLists(Result<(), String>),
+    /// Motor de bloqueo armado en otro hilo (serializado).
+    AdblockEngine(Result<Vec<u8>, String>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -68,7 +79,11 @@ enum PopKind {
     Save,
     Download,
     Menu,
+    Find,
 }
+
+/// Niveles de zoom de Ctrl+± (los de Chrome).
+const ZOOM_STEPS: &[f64] = &[0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0];
 
 struct Tab {
     id: u64,
@@ -82,6 +97,8 @@ struct Tab {
     scroll_y: f64,
     media_t: f64,
     restore: bool,
+    /// Zoom actual de la vista.
+    zoom: f64,
 }
 
 impl Tab {
@@ -106,6 +123,7 @@ impl Tab {
             scroll_y: 0.0,
             media_t: 0.0,
             restore: false,
+            zoom: 1.0,
         }
     }
 }
@@ -122,6 +140,12 @@ struct Paths {
     session: std::path::PathBuf,
     downloads: std::path::PathBuf,
     settings: std::path::PathBuf,
+    nosave: std::path::PathBuf,
+    zoom: std::path::PathBuf,
+    /// Carpeta local de esta ventana (perfil de WebView2, instancia); en la privada, la temporal.
+    local: std::path::PathBuf,
+    /// Carpeta local del perfil normal (listas de bloqueo compartidas con la ventana privada).
+    local_main: std::path::PathBuf,
 }
 
 struct Popup {
@@ -148,7 +172,22 @@ struct App {
     panel: bool,
     popup: Popup,
     pending: Option<Pending>,
+    /// Sitios donde se cerró la burbuja de guardar en esta sesión (no se vuelve a ofrecer hasta reiniciar).
     dismissed: HashSet<String>,
+    /// Sitios donde nunca se ofrece guardar la contraseña (persistente, nosave.json).
+    never_save: Vec<String>,
+    /// Zoom elegido por sitio (host → factor), zoom.json.
+    zooms: HashMap<String, f64>,
+    /// Última búsqueda en la página (Ctrl+F la repite).
+    find_q: String,
+    /// Pestañas de fondo abiertas seguidas desde una misma pestaña: (pestaña de origen, cuántas).
+    bg_run: Option<(u64, usize)>,
+    /// Ventana privada: perfil temporal InPrivate, sin historial ni sesión.
+    private: bool,
+    opts: ViewOpts,
+    /// Motor de bloqueo de anuncios (None mientras se arma o si está apagado).
+    adblock: adblock::Shared,
+    adblock_hooked: HashSet<u64>,
     /// Último relleno (pestaña, origen, usuario): en logins de dos pasos la contraseña se completa sola.
     last_fill: Option<(u64, String, String)>,
     /// Último campo de login informado por cada pestaña.
@@ -172,29 +211,59 @@ struct App {
 }
 
 fn main() {
-    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
-    let proxy = event_loop.create_proxy();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let private = args.iter().any(|a| a == "--private");
+    let open_urls: Vec<String> = args.iter().filter_map(|a| defaults::arg_to_url(a)).collect();
 
     // NAVEGADOR_HOME: perfil aparte (pruebas o un segundo perfil) sin tocar los datos normales.
     let home = std::env::var_os("NAVEGADOR_HOME").map(std::path::PathBuf::from);
-    let local = match &home {
+    let local_main = match &home {
         Some(h) => h.join("local"),
         None => dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("Navegador"),
     };
     let roaming = match &home {
         Some(h) => h.join("roaming"),
-        None => dirs::config_dir().unwrap_or_else(|| local.clone()).join("Navegador"),
+        None => dirs::config_dir().unwrap_or_else(|| local_main.clone()).join("Navegador"),
     };
+    // Ventana privada: perfil de WebView2 y datos de navegación en una carpeta temporal que se borra
+    // al salir. Marcadores, configuración y bóveda son los de siempre.
+    let local = if private {
+        cleanup_private_dirs();
+        std::env::temp_dir().join(format!("{PRIVATE_PREFIX}{}", std::process::id()))
+    } else {
+        local_main.clone()
+    };
+    let browsing = if private { local.join("datos") } else { roaming.clone() };
+
+    // Si ya hay un Duckint abierto, le pasa los enlaces y termina.
+    if !private && instance::forward(&local, &open_urls) {
+        return;
+    }
+
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+    if !private {
+        let p = proxy.clone();
+        instance::listen(&local, move |urls| {
+            let _ = p.send_event(UserEvent::External(urls));
+        });
+    }
+
     let paths = Paths {
         bookmarks: roaming.join("bookmarks.json"),
-        session: roaming.join("session.json"),
-        downloads: roaming.join("downloads.json"),
+        session: browsing.join("session.json"),
+        downloads: browsing.join("downloads.json"),
         settings: roaming.join("settings.json"),
+        nosave: roaming.join("nosave.json"),
+        zoom: browsing.join("zoom.json"),
+        local: local.clone(),
+        local_main: local_main.clone(),
     };
     let settings: Settings = store::load(&paths.settings);
+    let opts = ViewOpts { private };
 
     let window = WindowBuilder::new()
-        .with_title("Duckint")
+        .with_title(if private { "Duckint (privada)" } else { "Duckint" })
         .with_window_icon(tao::platform::windows::IconExtWindows::from_resource(1, None).ok())
         .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 820.0))
         .with_min_inner_size(tao::dpi::LogicalSize::new(560.0, 380.0))
@@ -210,7 +279,7 @@ fn main() {
     let mut ctx = WebContext::new(Some(local.join("perfil")));
     let (w, _) = logical_size(&window);
     let p = proxy.clone();
-    let toolbar = WebViewBuilder::new_with_web_context(&mut ctx)
+    let toolbar = web_builder(&mut ctx, &opts)
         .with_html(TOOLBAR_HTML)
         // La barra y la burbuja solo muestran su propio HTML: tienen acceso total al IPC.
         .with_navigation_handler(|url| guard::chrome_nav_ok(&url))
@@ -226,7 +295,7 @@ fn main() {
         .build_as_child(&window)
         .expect("no se pudo crear la barra (¿está instalado WebView2?)");
     let p = proxy.clone();
-    let popup_view = WebViewBuilder::new_with_web_context(&mut ctx)
+    let popup_view = web_builder(&mut ctx, &opts)
         .with_html(POPUP_HTML)
         // La barra y la burbuja solo muestran su propio HTML: tienen acceso total al IPC.
         .with_navigation_handler(|url| guard::chrome_nav_ok(&url))
@@ -248,7 +317,7 @@ fn main() {
         d.state = "failed".into(); // quedó a medias en una ejecución anterior
     }
     let first_dl = dl_list.iter().map(|d| d.id).max().unwrap_or(0) + 1;
-    let session: Session = store::load(&paths.session);
+    let session: Session = if private { Session::default() } else { store::load(&paths.session) };
     let mut app = App {
         tabs: Vec::new(),
         popup_view,
@@ -261,11 +330,19 @@ fn main() {
         popup: Popup { field: None, center: false, kind: None, x: 0.0, w: POPUP_W, h: 120.0, focus: false },
         pending: None,
         dismissed: HashSet::new(),
+        never_save: store::load(&paths.nosave),
+        zooms: store::load(&paths.zoom),
+        find_q: String::new(),
+        bg_run: None,
+        private,
+        opts,
+        adblock: Rc::new(RefCell::new(None)),
+        adblock_hooked: HashSet::new(),
         last_fill: None,
         fields: HashMap::new(),
         bookmarks: store::load(&paths.bookmarks),
-        history: History::load(roaming.join("history.json")),
-        favicons: favicons::Favicons::load(roaming.join("favicons.json")),
+        history: History::load(browsing.join("history.json")),
+        favicons: favicons::Favicons::load(browsing.join("favicons.json")),
         downloads: dl_list,
         dl_tab: HashMap::new(),
         dl_hook: downloads::Hook {
@@ -287,9 +364,18 @@ fn main() {
         let id = app.alloc_id();
         app.tabs.push(Tab::new(id, &st.url, &st.title, st.pinned));
     }
+    let mut first = session.active;
+    for url in &open_urls {
+        let id = app.alloc_id();
+        app.tabs.push(Tab::new(id, url, "", false));
+        first = app.tabs.len() - 1; // se muestra el enlace con el que se abrió
+    }
     if app.tabs.is_empty() {
         let id = app.alloc_id();
         app.tabs.push(Tab::new(id, NEW_TAB, "", false));
+    }
+    if app.settings.adblock {
+        app.start_adblock();
     }
     // Solo se crea la vista de la pestaña activa; el resto queda suspendida hasta abrirla.
     app.apply_theme(); // fondo oscuro/claro de la ventana desde el arranque
@@ -302,14 +388,14 @@ fn main() {
         .filter(|u| !app.favicons.has(u))
         .filter_map(favicons::key)
         .collect();
-    if !missing.is_empty() {
+    if !missing.is_empty() && !private {
         let p = app.proxy.clone();
         std::thread::spawn(move || {
             let found = import::Brave::locate().and_then(|b| b.favicons(&missing)).unwrap_or_default();
             let _ = p.send_event(UserEvent::BraveIcons { found, tried: missing });
         });
     }
-    let first = session.active.min(app.tabs.len() - 1);
+    let first = first.min(app.tabs.len() - 1);
     app.active = first;
     app.activate(first);
 
@@ -330,6 +416,11 @@ fn main() {
             app.favicons.flush();
             app.save_downloads();
             app.vault.lock();
+            if !app.private {
+                instance::release(&app.paths.local);
+            }
+            // La carpeta temporal de la ventana privada se borra en el próximo arranque de una
+            // ventana privada (ahora los procesos de WebView2 todavía la tienen abierta).
             exit = true;
         }
         *control_flow = if exit { ControlFlow::Exit } else { ControlFlow::WaitUntil(app.next_tick) };
@@ -393,6 +484,9 @@ impl App {
         if self.panel {
             return;
         }
+        if self.popup.kind == Some(PopKind::Find) && kind != PopKind::Find {
+            self.find_clear();
+        }
         let (w, _) = logical_size(&self.window);
         let (x, pw) = anchor.unwrap_or(((w - POPUP_W - 8.0).max(0.0), POPUP_W));
         self.popup.kind = Some(kind);
@@ -443,8 +537,11 @@ impl App {
     }
 
     fn hide_popup(&mut self) {
-        if self.popup.kind.take().is_some() {
+        if let Some(kind) = self.popup.kind.take() {
             let _ = self.popup_view.set_visible(false);
+            if kind == PopKind::Find {
+                self.find_clear(); // quita los resaltados de la página
+            }
         }
     }
 
@@ -506,11 +603,12 @@ impl App {
         let bounds = self.content_rect();
         let bg = self.bg_color();
         let (p1, p2, p3, p4) = (self.proxy.clone(), self.proxy.clone(), self.proxy.clone(), self.proxy.clone());
-        let view = WebViewBuilder::new_with_web_context(&mut self.ctx)
+        let view = web_builder(&mut self.ctx, &self.opts)
             .with_url(url)
             .with_bounds(bounds)
             .with_visible(false)
             .with_devtools(true)
+            .with_hotkeys_zoom(true) // Ctrl+rueda, Ctrl+± y Ctrl+0
             .with_theme(wry_theme(&self.settings.theme))
             .with_background_color(bg)
             .with_initialization_script(CONTENT_JS)
@@ -540,7 +638,151 @@ impl App {
         hook_messages(&view.webview(), p1, id);
         guard::hook_external_schemes(&view.webview());
         guard::lock_settings(&view.webview());
+        hook_zoom(&view, self.proxy.clone(), id);
+        if self.settings.adblock {
+            adblock::hook(&view.webview(), self.adblock.clone()); // vista nueva: siempre sin filtro previo
+            self.adblock_hooked.insert(id);
+        }
         Some(view)
+    }
+
+    /// Aplica el zoom guardado para el sitio de la pestaña (si cambió de sitio o se recreó la vista).
+    /// Un cambio hecho por código no dispara ZoomFactorChanged: el estado se actualiza aquí.
+    fn apply_site_zoom(&mut self, i: usize) {
+        let want = favicons::key(&self.tabs[i].live_url()).and_then(|h| self.zooms.get(&h).copied()).unwrap_or(1.0);
+        let t = &mut self.tabs[i];
+        if (t.zoom - want).abs() > 0.001 {
+            if let Some(v) = &t.view {
+                if v.zoom(want).is_ok() {
+                    t.zoom = want;
+                }
+            }
+        }
+    }
+
+    /// El usuario cambió el zoom (Ctrl+rueda, Ctrl+±, Ctrl+0 o el botón): se recuerda para el sitio.
+    fn on_zoom(&mut self, tab: u64, factor: f64) {
+        let Some(i) = self.tab_idx(tab) else { return };
+        let t = &mut self.tabs[i];
+        t.zoom = factor;
+        if let Some(host) = favicons::key(&t.live_url()) {
+            if (factor - 1.0).abs() < 0.001 {
+                self.zooms.remove(&host);
+            } else {
+                self.zooms.insert(host, (factor * 100.0).round() / 100.0);
+            }
+            store::save(&self.paths.zoom, &self.zooms);
+        }
+        if i == self.active {
+            self.render();
+        }
+    }
+
+    fn zoom_active(&mut self, dir: i64) {
+        let Some(t) = self.tabs.get(self.active) else { return };
+        let (id, z) = (t.id, zoom_step(t.zoom, dir));
+        if t.view.as_ref().is_some_and(|v| v.zoom(z).is_ok()) {
+            self.on_zoom(id, z);
+        }
+    }
+
+    // ---------- buscar en la página ----------
+
+    fn find_open(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        if tab.view.is_none() || tab.url == NEW_TAB {
+            return;
+        }
+        if self.popup.kind == Some(PopKind::Find) {
+            self.popup_call("pop.focusInput()");
+            let _ = self.popup_view.focus();
+            return;
+        }
+        let state = json!({ "mode": "find", "q": self.find_q });
+        self.show_popup(PopKind::Find, state, true, None);
+    }
+
+    fn find_clear(&self) {
+        self.eval_active("window.__navFind && window.__navFind('', 0)");
+    }
+
+    // ---------- pestañas de fondo, enlaces externos ----------
+
+    /// Clic medio / Ctrl+clic en un enlace: pestaña nueva detrás de la actual, cargando en segundo plano.
+    fn open_background(&mut self, opener: u64, url: &str) {
+        let n = match self.bg_run {
+            Some((o, n)) if o == opener => n,
+            _ => 0,
+        };
+        let pos = (self.active + 1 + n).min(self.tabs.len());
+        let id = self.alloc_id();
+        let mut tab = Tab::new(id, url, "", false);
+        tab.loading = true;
+        tab.view = self.build_view(id, url);
+        if let Some(v) = &tab.view {
+            let _ = v.set_memory_usage_level(MemoryUsageLevel::Low);
+        }
+        self.tabs.insert(pos, tab); // pos > active: el índice activo no cambia
+        self.apply_site_zoom(pos);
+        self.bg_run = Some((opener, n + 1));
+        if self.popup.kind.is_some() {
+            raise(&self.popup_view);
+        }
+        self.render();
+        self.save_session();
+    }
+
+    /// Enlaces que llegan de otra ejecución (Duckint como navegador predeterminado).
+    fn on_external(&mut self, urls: Vec<String>) {
+        if self.window.is_minimized() {
+            self.window.set_minimized(false);
+        }
+        self.window.set_focus();
+        for u in urls {
+            self.new_tab(&u);
+        }
+    }
+
+    /// Bloqueo de anuncios: arma el motor con las listas guardadas y las renueva si están viejas.
+    fn start_adblock(&mut self) {
+        let local = self.paths.local_main.clone();
+        if adblock::installed(&local) {
+            self.build_adblock();
+        }
+        if adblock::stale(&local) {
+            let p = self.proxy.clone();
+            adblock::download(&local, move |r| {
+                let _ = p.send_event(UserEvent::AdblockLists(r));
+            });
+        }
+        // Las pestañas ya abiertas también se filtran (las nuevas se enganchan al crearse).
+        for i in 0..self.tabs.len() {
+            self.hook_adblock(i);
+        }
+    }
+
+    fn build_adblock(&self) {
+        let (local, p) = (self.paths.local_main.clone(), self.proxy.clone());
+        std::thread::spawn(move || {
+            let _ = p.send_event(UserEvent::AdblockEngine(adblock::build(&local)));
+        });
+    }
+
+    fn hook_adblock(&mut self, i: usize) {
+        let t = &self.tabs[i];
+        if !self.settings.adblock || self.adblock_hooked.contains(&t.id) {
+            return;
+        }
+        if let Some(v) = &t.view {
+            adblock::hook(&v.webview(), self.adblock.clone());
+            self.adblock_hooked.insert(t.id);
+        }
+    }
+
+    fn record_visit(&mut self, url: &str, title: &str) {
+        if !self.private {
+            self.history.record(url, title);
+        }
     }
 
     fn activate(&mut self, idx: usize) {
@@ -550,14 +792,19 @@ impl App {
         // La vista anterior se oculta DESPUÉS de mostrar la nueva: si no, por un instante
         // se ve el fondo de la ventana (destello).
         let prev = (idx != self.active).then_some(self.active);
-        if prev.is_some() && self.popup.kind != Some(PopKind::Download) {
-            self.hide_popup();
+        if prev.is_some() {
+            self.bg_run = None;
+            if self.popup.kind != Some(PopKind::Download) {
+                self.hide_popup();
+            }
         }
         self.active = idx;
         if self.tabs[idx].view.is_none() {
             let (id, url) = (self.tabs[idx].id, self.tabs[idx].url.clone());
             let view = self.build_view(id, &url);
             self.tabs[idx].view = view;
+            self.tabs[idx].zoom = 1.0;
+            self.apply_site_zoom(idx);
         }
         let bounds = self.content_rect();
         let tab = &mut self.tabs[idx];
@@ -598,6 +845,10 @@ impl App {
     fn close_tab(&mut self, id: u64) {
         let Some(idx) = self.tab_idx(id) else { return };
         let was_active = idx == self.active;
+        if was_active && self.popup.kind == Some(PopKind::Find) {
+            self.hide_popup();
+        }
+        self.bg_run = None;
         self.tabs.remove(idx); // destruye su WebView y libera su memoria
         if self.pending.as_ref().is_some_and(|p| p.tab == id) {
             self.pending = None;
@@ -661,8 +912,9 @@ impl App {
                     self.fields.remove(&tab); // página nueva: el campo anterior ya no existe
                 }
                 let Some(i) = self.tab_idx(tab) else { return };
+                self.tabs[i].url = url.clone();
+                self.apply_site_zoom(i); // zoom por sitio (Ctrl+± se recuerda para cada host)
                 let t = &mut self.tabs[i];
-                t.url = url.clone();
                 t.loading = !finished;
                 if finished && t.restore {
                     // Volvió de suspensión: mismo scroll y mismo minuto del video.
@@ -673,10 +925,10 @@ impl App {
                 }
                 if finished {
                     let title = t.title.clone();
-                    self.history.record(&url, &title);
+                    self.record_visit(&url, &title);
                     self.save_session();
-                } else if i == self.active && matches!(self.popup.kind, Some(PopKind::Fill | PopKind::Suggest)) {
-                    self.hide_popup(); // la burbuja de "rellenar" era para la página anterior
+                } else if i == self.active && matches!(self.popup.kind, Some(PopKind::Fill | PopKind::Suggest | PopKind::Find)) {
+                    self.hide_popup(); // la burbuja era para la página anterior
                 }
                 self.render();
             }
@@ -696,6 +948,23 @@ impl App {
             UserEvent::OpenTab(url) => {
                 if guard::web_url(&url) {
                     self.new_tab(&url);
+                }
+            }
+            UserEvent::Zoom { tab, factor } => self.on_zoom(tab, factor),
+            UserEvent::External(urls) => self.on_external(urls),
+            UserEvent::AdblockLists(r) => match r {
+                Ok(()) => self.build_adblock(),
+                Err(e) if self.adblock.borrow().is_none() => {
+                    // Sin listas anteriores no hay bloqueo: se avisa. Con listas viejas se sigue con esas.
+                    if !self.panel && self.popup.kind.is_none() {
+                        self.show_popup(PopKind::Download, json!({ "mode": "info", "text": e, "error": true }), false, None);
+                    }
+                }
+                Err(_) => {}
+            },
+            UserEvent::AdblockEngine(r) => {
+                if self.settings.adblock {
+                    *self.adblock.borrow_mut() = r.ok().and_then(|b| adblock::deserialize(&b));
                 }
             }
             UserEvent::Dl(tab, e) => self.on_download(tab, e),
@@ -825,7 +1094,7 @@ impl App {
                 if self.tabs[i].url != src && (src.starts_with("http://") || src.starts_with("https://")) {
                     let title = take_str(&mut v, "title");
                     self.tabs[i].url = src.clone();
-                    self.history.record(&src, &title);
+                    self.record_visit(&src, &title);
                     self.save_session();
                     if is_active {
                         self.render();
@@ -859,11 +1128,29 @@ impl App {
                     "l" => self.focus_address(),
                     "h" => self.ui_call("ui.openPanel('history')"),
                     "j" => self.ui_call("ui.openPanel('downloads')"),
+                    "f" => self.find_open(),
+                    "n" => open_private_window(),
                     _ => {}
+                }
+            }
+            "open-bg" => {
+                let url = take_str(&mut v, "url");
+                if guard::web_url(&url) {
+                    self.open_background(tab, &url);
+                }
+            }
+            "find-result" => {
+                if is_active && self.popup.kind == Some(PopKind::Find) {
+                    let (i, n) = (v["i"].as_u64().unwrap_or(0), v["n"].as_u64().unwrap_or(0));
+                    self.popup_call(&format!("pop.findCount({i}, {n})"));
                 }
             }
             "login-submit" => {
                 if !(origin.starts_with("https://") || origin.starts_with("http://")) {
+                    return;
+                }
+                // «Nunca para este sitio» (persistente) o cerrada con × en esta sesión.
+                if self.never_save.contains(&origin) || self.dismissed.contains(&origin) {
                     return;
                 }
                 let username = Zeroizing::new(take_str(&mut v, "u"));
@@ -978,9 +1265,6 @@ impl App {
             // --- burbuja ---
             "pop-size" => self.popup_sized(v["h"].as_f64().unwrap_or(120.0)),
             "pop-close" => {
-                if self.popup.kind == Some(PopKind::Fill) {
-                    self.dismissed.insert(origin_of(&self.current_url()));
-                }
                 if self.popup.kind == Some(PopKind::Save) {
                     if let Some(p) = self.pending.take() {
                         self.dismissed.insert(p.origin.clone());
@@ -1076,8 +1360,38 @@ impl App {
             }
             "save-login" => {
                 let accept = v["accept"].as_bool().unwrap_or(false);
+                if !accept && v["never"].as_bool() == Some(true) {
+                    if let Some(p) = &self.pending {
+                        if !self.never_save.contains(&p.origin) {
+                            self.never_save.push(p.origin.clone());
+                            self.never_save.sort();
+                            store::save(&self.paths.nosave, &self.never_save);
+                        }
+                    }
+                }
                 let master = Zeroizing::new(take_str(&mut v, "pw"));
                 self.save_login(accept, &master);
+            }
+            "nosave-remove" => {
+                let o = take_str(&mut v, "origin");
+                self.never_save.retain(|x| *x != o);
+                store::save(&self.paths.nosave, &self.never_save);
+                self.render();
+            }
+
+            // --- buscar en la página, zoom, ventana privada, navegador predeterminado ---
+            "find-open" => self.find_open(),
+            "find" => {
+                self.find_q = take_str(&mut v, "q");
+                let dir = v["dir"].as_i64().unwrap_or(0).clamp(-1, 1);
+                self.eval_active(&format!("window.__navFind && window.__navFind({}, {dir})", json!(self.find_q)));
+            }
+            "zoom-reset" => self.zoom_active(0),
+            "zoom-step" => self.zoom_active(v["d"].as_i64().unwrap_or(0)),
+            "private" => open_private_window(),
+            "default-browser" => {
+                let r = defaults::register();
+                self.result("default", r);
             }
 
             // --- marcadores ---
@@ -1187,9 +1501,15 @@ impl App {
                     .map_err(|e| e.to_string())
                     .and_then(Settings::sanitized);
                 let r = r.map(|s| {
+                    let (was, now) = (self.settings.adblock, s.adblock);
                     self.settings = s;
                     store::save(&self.paths.settings, &self.settings);
                     self.apply_theme();
+                    if now && !was {
+                        self.start_adblock();
+                    } else if was && !now {
+                        *self.adblock.borrow_mut() = None; // los filtros quedan, pero dejan pasar todo
+                    }
                 });
                 self.result("settings", r);
             }
@@ -1513,6 +1833,9 @@ impl App {
             "settings": self.settings,
             "maximized": self.maximized,
             "engines": engines,
+            "private": self.private,
+            "zoom": tab.zoom,
+            "neverSave": self.never_save,
         });
         self.ui_call(&format!("ui.render({state})"));
         self.popup_call(&format!("pop.accent({})", json!(self.settings.accent)));
@@ -1524,10 +1847,14 @@ impl App {
 
     fn update_title(&self) {
         let t = self.tabs.get(self.active).map(|t| t.title.as_str()).unwrap_or("");
-        self.window.set_title(&if t.is_empty() { "Duckint".to_string() } else { format!("{t} — Duckint") });
+        let app = if self.private { "Duckint (privada)" } else { "Duckint" };
+        self.window.set_title(&if t.is_empty() { app.to_string() } else { format!("{t} — {app}") });
     }
 
     fn save_session(&self) {
+        if self.private {
+            return; // la ventana privada no deja sesión que restaurar
+        }
         let s = Session {
             tabs: self
                 .tabs
@@ -1565,6 +1892,7 @@ impl App {
                     t.url = t.live_url(); // la página donde quedó, no la de la carga inicial
                     t.restore = t.scroll_y > 0.0 || t.media_t > 5.0;
                     t.view = None; // destruye el renderer de la pestaña
+                    self.adblock_hooked.remove(&t.id);
                     t.loading = false;
                     changed = true;
                 }
@@ -1583,12 +1911,89 @@ impl App {
     }
 }
 
+/// Opciones que deben ser iguales en todas las vistas del perfil (WebView2 rechaza crear una vista
+/// con opciones de entorno distintas a las del resto).
+struct ViewOpts {
+    private: bool,
+}
+
+const PRIVATE_PREFIX: &str = "Duckint-privada-";
+
+fn web_builder<'a>(ctx: &'a mut WebContext, opts: &ViewOpts) -> WebViewBuilder<'a> {
+    WebViewBuilder::new_with_web_context(ctx)
+        .with_incognito(opts.private)
+}
+
+/// Borra perfiles de ventanas privadas que quedaron de ejecuciones anteriores (su proceso ya no existe).
+fn cleanup_private_dirs() {
+    let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(pid) = name.strip_prefix(PRIVATE_PREFIX).and_then(|p| p.parse::<u32>().ok()) else { continue };
+        if pid != std::process::id() && !process_alive(pid) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+fn process_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let mut code = 0u32;
+        let alive = GetExitCodeProcess(h, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
+        let _ = CloseHandle(h);
+        alive
+    }
+}
+
+/// Ventana privada: otro proceso de Duckint con `--private` (perfil temporal InPrivate).
+fn open_private_window() {
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--private");
+        if let Some(h) = std::env::var_os("NAVEGADOR_HOME") {
+            cmd.env("NAVEGADOR_HOME", h);
+        }
+        let _ = cmd.spawn();
+    }
+}
+
+/// Factor de zoom siguiente/anterior en la escala de Ctrl+±.
+fn zoom_step(cur: f64, dir: i64) -> f64 {
+    match dir {
+        0 => 1.0,
+        d if d > 0 => ZOOM_STEPS.iter().copied().find(|z| *z > cur + 0.001).unwrap_or(cur),
+        _ => ZOOM_STEPS.iter().rev().copied().find(|z| *z < cur - 0.001).unwrap_or(cur),
+    }
+}
+
 /// RAM física disponible en Windows, en MB.
 fn available_memory_mb() -> Option<u64> {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     unsafe { GlobalMemoryStatusEx(&mut m).ok()? };
     Some(m.ullAvailPhys / (1024 * 1024))
+}
+
+/// Avisa cada cambio de zoom de la vista (Ctrl+rueda, Ctrl+±, Ctrl+0 o `zoom()`).
+fn hook_zoom(view: &WebView, proxy: EventLoopProxy<UserEvent>, tab: u64) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller;
+    use webview2_com::ZoomFactorChangedEventHandler;
+    let controller = view.controller();
+    let handler = ZoomFactorChangedEventHandler::create(Box::new(move |sender: Option<ICoreWebView2Controller>, _| {
+        if let Some(c) = sender {
+            let mut factor = 1.0;
+            unsafe { c.ZoomFactor(&mut factor)? };
+            let _ = proxy.send_event(UserEvent::Zoom { tab, factor });
+        }
+        Ok(())
+    }));
+    let mut token = 0i64;
+    unsafe {
+        let _ = controller.add_ZoomFactorChanged(&handler, &mut token);
+    }
 }
 
 /// Trae una vista al frente (las vistas creadas después quedan encima en el orden Z).
@@ -1822,5 +2227,19 @@ mod tests {
         assert_ne!(bm_key("https://www.youtube.com/watch?v=1"), bm_key("https://www.youtube.com/watch?v=2"));
         assert_ne!(bm_key("http://localhost:3000/"), bm_key("http://localhost:8080/"));
         assert_eq!(clean_url("https://a.com/?utm_source=x"), "https://a.com/");
+    }
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    use super::zoom_step;
+
+    #[test]
+    fn pasos_de_zoom() {
+        assert_eq!(zoom_step(1.0, 1), 1.1);
+        assert_eq!(zoom_step(1.0, -1), 0.9);
+        assert_eq!(zoom_step(1.25, 0), 1.0);
+        assert_eq!(zoom_step(5.0, 1), 5.0);
+        assert_eq!(zoom_step(1.13, 1), 1.25); // zoom libre (Ctrl+rueda) salta al siguiente nivel
     }
 }

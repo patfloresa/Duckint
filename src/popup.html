@@ -55,6 +55,11 @@
   .mi:hover { background: var(--hover); }
   .mi .hint { color: var(--muted); font-size: 12px; }
   .menu hr { border: 0; border-top: 1px solid var(--border); margin: 4px 0; width: 100%; }
+  /* buscar en la página */
+  .find { display: flex; align-items: center; gap: 4px; padding: 6px 6px 6px 8px; }
+  .find .fq { flex: 1; margin: 0; }
+  .find .count { color: var(--muted); font-size: 12px; white-space: nowrap; min-width: 62px; text-align: right; }
+  .find .count.none { color: var(--danger); }
   .bar { height: 4px; background: var(--hover); border-radius: 2px; overflow: hidden; margin-top: 8px; }
   .bar i { display: block; height: 100%; width: 35%; background: var(--accent); animation: slide 1.2s infinite ease-in-out; }
   @keyframes slide { from { transform: translateX(-100%) } to { transform: translateX(300%) } }
@@ -84,10 +89,17 @@
   const err = () => el('div', { class: 'err', id: 'err' });
   let mode = null, timer = 0, sugItems = [];
 
+  let lastH = 0;
   function report() {
     // setTimeout y no requestAnimationFrame: la burbuja está oculta y rAF no corre en vistas ocultas.
-    setTimeout(() => send({ t: 'pop-size', h: Math.ceil(root.getBoundingClientRect().height) }), 0);
+    setTimeout(() => { lastH = Math.ceil(root.getBoundingClientRect().height); send({ t: 'pop-size', h: lastH }); }, 0);
   }
+  // La primera medida se toma con la burbuja oculta y puede quedar corta (la fuente todavía no
+  // carga, un texto cambia de línea…): si el contenido cambia de alto se vuelve a informar.
+  new ResizeObserver(() => {
+    const h = Math.ceil(root.getBoundingClientRect().height);
+    if (mode && h !== lastH) { lastH = h; send({ t: 'pop-size', h }); }
+  }).observe(root);
 
   const views = {
     suggest(s) {
@@ -151,7 +163,22 @@
       }
       const p = el('p', {}, '¿Guardar la contraseña de ', el('b', { textContent: s.user || '(sin usuario)' }), ' para ', el('b', { textContent: host(s.origin) }), '?');
       return [head('🔑 Guardar contraseña'), p, a, b, err(),
-        el('div', { class: 'actions' }, btn('Ahora no', () => send({ t: 'save-login', accept: false })), btn('Guardar', go, true))];
+        el('div', { class: 'actions' },
+          el('button', { class: 'link', textContent: 'Nunca para este sitio', on: { click: () => send({ t: 'save-login', accept: false, never: true }) } }),
+          btn('Ahora no', () => send({ t: 'save-login', accept: false })), btn('Guardar', go, true))];
+    },
+
+    find(s) {
+      const count = el('span', { class: 'count', id: 'fcount' });
+      const q = el('input', { class: 'fq', placeholder: 'Buscar en la página', value: s.q || '', spellcheck: false,
+        on: {
+          input: () => send({ t: 'find', q: q.value, dir: 0 }),
+          keydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); send({ t: 'find', q: q.value, dir: e.shiftKey ? -1 : 1 }); } },
+        } });
+      const nav = (txt, dir, title) => el('button', { class: 'x', textContent: txt, title, on: { click: () => { send({ t: 'find', q: q.value, dir }); q.focus(); } } });
+      if (s.q) setTimeout(() => { q.select(); send({ t: 'find', q: q.value, dir: 0 }); }, 0);
+      return [el('div', { class: 'find' }, q, count, nav('↑', -1, 'Anterior (Mayús+Enter)'), nav('↓', 1, 'Siguiente (Enter)'),
+        el('button', { class: 'x', textContent: '×', title: 'Cerrar (Esc)', on: { click: close } }))];
     },
 
     download(s) {
@@ -162,9 +189,12 @@
     },
 
     menu(s) {
-      const item = (text, hint, msg) => el('button', { class: 'mi', on: { click: () => { send(msg); if (msg.t !== 'open-panel') close(); } } },
+      const item = (text, hint, msg) => el('button', { class: 'mi', on: { click: () => { send(msg); if (msg.t !== 'open-panel' && msg.t !== 'find-open') close(); } } },
         el('span', { textContent: text }), hint ? el('span', { class: 'hint', textContent: hint }) : null);
       return [el('div', { class: 'menu' },
+        item('Nueva ventana privada', 'Ctrl+Mayús+N', { t: 'private' }),
+        item('Buscar en la página', 'Ctrl+F', { t: 'find-open' }),
+        el('hr'),
         item('Contraseñas', '', { t: 'open-panel', name: 'passwords' }),
         item('Historial', 'Ctrl+H', { t: 'open-panel', name: 'history' }),
         item('Descargas', 'Ctrl+J', { t: 'open-panel', name: 'downloads' }),
@@ -176,8 +206,10 @@
     },
 
     info(s) {
-      timer = setTimeout(() => { if (mode === 'info') close(); }, 2500);
-      return [el('div', { class: 'head' }, el('h1', { class: 'ok', textContent: '✓ ' + s.text }), el('button', { class: 'x', textContent: '×', on: { click: close } }))];
+      timer = setTimeout(() => { if (mode === 'info') close(); }, s.text.length > 60 ? 8000 : 2500);
+      const text = el('h1', { class: s.error ? '' : 'ok', textContent: (s.error ? '' : '✓ ') + s.text, style: 'white-space:normal' });
+      if (s.error) text.style.color = 'var(--danger)';
+      return [el('div', { class: 'head' }, text, el('button', { class: 'x', textContent: '×', on: { click: close } }))];
     },
   };
 
@@ -188,7 +220,7 @@
       clearTimeout(timer);
       mode = s.mode;
       const kids = (views[s.mode] || (() => []))(s);
-      root.replaceChildren(s.mode === 'suggest' || s.mode === 'menu' ? kids[0] : el('div', { class: 'card' }, ...kids));
+      root.replaceChildren(s.mode === 'suggest' || s.mode === 'menu' || s.mode === 'find' ? kids[0] : el('div', { class: 'card' }, ...kids));
       report();
       const first = root.querySelector('input');
       if (first) setTimeout(() => first.focus(), 30);
@@ -198,6 +230,12 @@
       root.querySelectorAll('.sug .it').forEach((n, k) => n.classList.toggle('sel', k === i));
     },
     result(r) { if (!r.ok) showErr(r.error); },
+    findCount(i, n) {
+      const c = document.getElementById('fcount'); if (!c) return;
+      const q = root.querySelector('.fq');
+      c.textContent = q && q.value ? (n ? i + ' de ' + n + (n >= 1000 ? '+' : '') : 'Sin resultados') : '';
+      c.classList.toggle('none', !!(q && q.value) && !n);
+    },
     accent(name) { applyAccent(name); },
   };
   const ACCENTS = { blue: ['#2563eb', '#3b82f6'], green: ['#16a34a', '#22c55e'], purple: ['#7c3aed', '#a78bfa'], orange: ['#ea580c', '#fb923c'], pink: ['#db2777', '#f472b6'] };
