@@ -36,6 +36,8 @@ use zeroize::Zeroizing;
 const TOOLBAR_H: f64 = 102.0;
 const POPUP_Y: f64 = 74.0;
 const POPUP_W: f64 = 360.0;
+/// Distancia entre la burbuja de contraseñas y el campo de login (queda a su izquierda).
+const FIELD_GAP: f64 = 80.0;
 const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(30);
 /// Con menos RAM libre que esto en Windows, las pestañas de fondo se suspenden tras 1 minuto.
 const LOW_MEMORY_MB: u64 = 1500;
@@ -411,13 +413,14 @@ impl App {
         let (x, y) = if self.popup.center {
             let (w, h) = logical_size(&self.window);
             (((w - self.popup.w) / 2.0).max(0.0), ((h - self.popup.h) / 2.0).max(POPUP_Y))
-        } else if let Some((fx, fy, _fw, fh)) = self.popup.field {
-            // Debajo del campo; si no cabe, encima. Siempre dentro de la ventana.
-            let (w, h) = logical_size(&self.window);
-            let below = TOOLBAR_H + fy + fh + 6.0;
-            let y = if below + self.popup.h <= h { below } else { (TOOLBAR_H + fy - self.popup.h - 6.0).max(TOOLBAR_H) };
-            (fx.clamp(8.0, (w - self.popup.w - 8.0).max(8.0)), y)
+        } else if let Some((fx, fy, _fw, _fh)) = self.popup.field.filter(|f| f.0 - FIELD_GAP - self.popup.w >= 8.0) {
+            // A la izquierda del campo, separada FIELD_GAP: no tapa lo que se escribe ni el botón de
+            // enviar. Alineada con el borde superior del campo, siempre dentro de la ventana.
+            let (_, h) = logical_size(&self.window);
+            let y = (TOOLBAR_H + fy).clamp(TOOLBAR_H, (h - self.popup.h - 8.0).max(TOOLBAR_H));
+            (fx - FIELD_GAP - self.popup.w, y)
         } else {
+            // Sin espacio a la izquierda: como burbuja del navegador, arriba a la derecha.
             (self.popup.x, POPUP_Y)
         };
         let _ = self.popup_view.set_bounds(rect(x, y, self.popup.w, self.popup.h));
@@ -799,7 +802,13 @@ impl App {
                     return;
                 }
                 if !self.vault.is_unlocked() {
-                    self.login_popup(true);
+                    // Aviso chico bajo el campo y SIN foco: se puede seguir escribiendo. La clave
+                    // maestra se pide solo al pulsar "Desbloquear". Con "Ahora no" no vuelve en el sitio.
+                    if !self.dismissed.contains(&origin) {
+                        let state = json!({ "mode": "locked", "origin": origin });
+                        self.show_popup(PopKind::Fill, state, false, None);
+                        self.popup.field = self.fields.get(&tab).copied();
+                    }
                 } else if !self.creds_for(&origin).is_empty() {
                     self.login_popup(false);
                 }
@@ -996,6 +1005,7 @@ impl App {
                     self.hide_popup();
                 }
             }
+            "vault-ask" => self.login_popup(true),
             "key-click" => {
                 if self.popup.kind == Some(PopKind::Fill) {
                     self.hide_popup();

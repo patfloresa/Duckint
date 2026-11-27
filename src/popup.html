@@ -117,6 +117,13 @@
       return kids;
     },
 
+    // Bóveda bloqueada al hacer clic en un campo: aviso chico, sin input, para no quitar el foco.
+    locked(s) {
+      return [head('🔒 Bóveda bloqueada'),
+        el('div', { class: 'actions' }, btn('Ahora no', close),
+          btn('Desbloquear', () => send({ t: 'vault-ask' }), true))];
+    },
+
     unlock(s) {
       const a = pw(s.create ? 'Contraseña maestra (mínimo 8)' : 'Contraseña maestra', go);
       const b = s.create ? pw('Repítela', go) : null;
