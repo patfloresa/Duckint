@@ -7,6 +7,7 @@
 
 mod downloads;
 mod favicons;
+mod guard;
 mod history;
 mod import;
 mod store;
@@ -54,6 +55,8 @@ enum UserEvent {
     Favicon { tab: u64, url: String, png: Vec<u8> },
     /// Íconos leídos de Brave en segundo plano: encontrados y hosts buscados.
     BraveIcons { found: HashMap<String, Vec<u8>>, tried: HashSet<String> },
+    /// Fin de ClearBrowsingData del perfil de WebView2.
+    Cleared(Result<(), String>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -159,6 +162,8 @@ struct App {
     vault: Vault,
     paths: Paths,
     proxy: EventLoopProxy<UserEvent>,
+    /// Último atajo recibido de una página (freno contra abrir pestañas en bucle).
+    last_key: Instant,
     quit: bool,
     maximized: bool,
     window: Window,
@@ -205,23 +210,33 @@ fn main() {
     let p = proxy.clone();
     let toolbar = WebViewBuilder::new_with_web_context(&mut ctx)
         .with_html(TOOLBAR_HTML)
+        // La barra y la burbuja solo muestran su propio HTML: tienen acceso total al IPC.
+        .with_navigation_handler(|url| guard::chrome_nav_ok(&url))
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_bounds(rect(0.0, 0.0, w, TOOLBAR_H))
         .with_theme(wry_theme(&settings.theme))
         .with_devtools(cfg!(debug_assertions))
         .with_ipc_handler(move |req| {
-            let _ = p.send_event(UserEvent::Ui(req.into_body()));
+            if guard::chrome_nav_ok(&req.uri().to_string()) {
+                let _ = p.send_event(UserEvent::Ui(req.into_body()));
+            }
         })
         .build_as_child(&window)
         .expect("no se pudo crear la barra (¿está instalado WebView2?)");
     let p = proxy.clone();
     let popup_view = WebViewBuilder::new_with_web_context(&mut ctx)
         .with_html(POPUP_HTML)
+        // La barra y la burbuja solo muestran su propio HTML: tienen acceso total al IPC.
+        .with_navigation_handler(|url| guard::chrome_nav_ok(&url))
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_bounds(rect(0.0, POPUP_Y, POPUP_W, 120.0))
         .with_visible(false)
         .with_theme(wry_theme(&settings.theme))
         .with_devtools(cfg!(debug_assertions))
         .with_ipc_handler(move |req| {
-            let _ = p.send_event(UserEvent::Ui(req.into_body()));
+            if guard::chrome_nav_ok(&req.uri().to_string()) {
+                let _ = p.send_event(UserEvent::Ui(req.into_body()));
+            }
         })
         .build_as_child(&window)
         .expect("no se pudo crear la burbuja");
@@ -261,6 +276,7 @@ fn main() {
         vault: Vault::new(roaming.join("vault.bin")),
         paths,
         proxy,
+        last_key: Instant::now(),
         quit: false,
         maximized: false,
         window,
@@ -495,11 +511,9 @@ impl App {
             .with_theme(wry_theme(&self.settings.theme))
             .with_background_color(bg)
             .with_initialization_script(CONTENT_JS)
-            .with_ipc_handler(move |req| {
-                // El origen lo entrega WebView2 (Source del mensaje); la página no lo puede falsificar.
-                let src = req.uri().to_string();
-                let _ = p1.send_event(UserEvent::Content { tab: id, src, body: req.into_body() });
-            })
+            // Sin with_ipc_handler: wry define `window.ipc` como propiedad no configurable y rompe
+            // páginas que declaran su propio `ipc` global (Google Sheets: "Problema al cargar").
+            // Los mensajes llegan por chrome.webview.postMessage (ver hook_messages).
             .with_on_page_load_handler(move |ev, url| {
                 let _ = p2.send_event(UserEvent::PageLoad { tab: id, url, finished: matches!(ev, PageLoadEvent::Finished) });
             })
@@ -520,6 +534,9 @@ impl App {
             .ok()?;
         downloads::hook(&view.webview(), &self.dl_hook, self.proxy.clone(), id, |tab, e| UserEvent::Dl(tab, e));
         favicons::hook(&view.webview(), self.proxy.clone(), id, |tab, url, png| UserEvent::Favicon { tab, url, png });
+        hook_messages(&view.webview(), p1, id);
+        guard::hook_external_schemes(&view.webview());
+        guard::lock_settings(&view.webview());
         Some(view)
     }
 
@@ -671,7 +688,13 @@ impl App {
                 }
                 self.render();
             }
-            UserEvent::OpenTab(url) => self.new_tab(&url),
+            // Pedido por la página (target=_blank / window.open): solo http(s). Con load_url el host
+            // se saltaría el bloqueo de Chromium a file:, y una página podría abrir archivos locales.
+            UserEvent::OpenTab(url) => {
+                if guard::web_url(&url) {
+                    self.new_tab(&url);
+                }
+            }
             UserEvent::Dl(tab, e) => self.on_download(tab, e),
             UserEvent::BraveIcons { found, tried } => {
                 for h in &tried {
@@ -692,6 +715,7 @@ impl App {
                     self.render();
                 }
             }
+            UserEvent::Cleared(r) => self.result("clear-data", r),
         }
     }
 
@@ -745,6 +769,10 @@ impl App {
 
     fn on_content(&mut self, tab: u64, src: String, body: String) {
         let body = Zeroizing::new(body);
+        // content.js comparte el mundo JS con la página: el mensaje puede venir de ella.
+        if body.len() > guard::MAX_PAGE_MSG || !(guard::web_url(&src) || src == NEW_TAB) {
+            return;
+        }
         let Ok(mut v) = serde_json::from_str::<Value>(&body) else { return };
         let is_active = tab == self.active_id();
         let origin = origin_of(&src);
@@ -812,14 +840,19 @@ impl App {
                     }
                 }
             }
-            "key" => match v["k"].as_str().unwrap_or("") {
-                "t" => self.new_tab(NEW_TAB),
-                "w" => self.close_tab(tab),
-                "l" => self.focus_address(),
-                "h" => self.ui_call("ui.openPanel('history')"),
-                "j" => self.ui_call("ui.openPanel('downloads')"),
-                _ => {}
-            },
+            // Atajos: la página podría mandarlos sin tecla real; solo la pestaña activa y con freno.
+            "key" if !is_active || self.last_key.elapsed() < Duration::from_millis(250) => {}
+            "key" => {
+                self.last_key = Instant::now();
+                match v["k"].as_str().unwrap_or("") {
+                    "t" => self.new_tab(NEW_TAB),
+                    "w" => self.close_tab(tab),
+                    "l" => self.focus_address(),
+                    "h" => self.ui_call("ui.openPanel('history')"),
+                    "j" => self.ui_call("ui.openPanel('downloads')"),
+                    _ => {}
+                }
+            }
             "login-submit" => {
                 if !(origin.starts_with("https://") || origin.starts_with("http://")) {
                     return;
@@ -1080,6 +1113,17 @@ impl App {
                 self.history.flush();
                 self.ui_call("ui.historyList([])");
             }
+            "clear-data" => {
+                let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
+                let (history, cookies, cache, site) = (flag("history"), flag("cookies"), flag("cache"), flag("site"));
+                if history {
+                    self.history.clear();
+                    self.history.flush();
+                }
+                if let Err(e) = clear_browsing_data(&self.toolbar, history, cookies, cache, site, self.proxy.clone()) {
+                    self.result("clear-data", Err(e));
+                }
+            }
 
             // --- descargas ---
             "dl-pause" | "dl-resume" | "dl-cancel" => {
@@ -1087,7 +1131,8 @@ impl App {
             }
             "dl-open" | "dl-folder" => {
                 if let Some(d) = self.downloads.iter().find(|d| d.id == id) {
-                    if t == "dl-open" && d.state == "done" {
+                    // Ejecutables y scripts (.exe, .bat, .ps1, .lnk…) no se lanzan: se muestran en la carpeta.
+                    if t == "dl-open" && d.state == "done" && !guard::runnable_file(&d.path) {
                         downloads::open_file(&d.path);
                     } else if std::path::Path::new(&d.path).exists() {
                         downloads::show_in_folder(&d.path);
@@ -1548,6 +1593,80 @@ fn raise(view: &WebView) {
             let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
+}
+
+/// Mensajes de content.js (chrome.webview.postMessage) sin pasar por el `window.ipc` de wry.
+/// Solo el documento principal: los iframes van por otro evento (FrameWebMessageReceived).
+fn hook_messages(webview: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2, proxy: EventLoopProxy<UserEvent>, tab: u64) {
+    use webview2_com::{take_pwstr, WebMessageReceivedEventHandler};
+    use windows::core::PWSTR;
+    let handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else { return Ok(()) };
+        unsafe {
+            // El origen lo entrega WebView2 (Source del mensaje); la página no lo puede falsificar.
+            let mut p = PWSTR::null();
+            args.Source(&mut p)?;
+            let src = take_pwstr(p);
+            let mut p = PWSTR::null();
+            if args.TryGetWebMessageAsString(&mut p).is_ok() {
+                let body = take_pwstr(p);
+                let _ = proxy.send_event(UserEvent::Content { tab, src, body });
+            }
+        }
+        Ok(())
+    }));
+    let mut tok = Default::default();
+    unsafe {
+        let _ = webview.add_WebMessageReceived(&handler, &mut tok);
+    }
+}
+
+/// Borra datos del perfil de WebView2 (compartido por todas las pestañas). Asíncrono: al
+/// terminar llega `UserEvent::Cleared`. Las contraseñas de la bóveda no viven aquí.
+fn clear_browsing_data(
+    view: &WebView,
+    history: bool,
+    cookies: bool,
+    cache: bool,
+    site: bool,
+    proxy: EventLoopProxy<UserEvent>,
+) -> Result<(), String> {
+    use webview2_com::ClearBrowsingDataCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    use windows::core::Interface;
+    let mut k = 0;
+    if history {
+        k |= COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY.0;
+    }
+    if cookies {
+        k |= COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES.0;
+    }
+    if cache {
+        // Caché HTTP + service workers: lo que rompe Drive/Docs ("borrando los recursos de aplicaciones").
+        k |= COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE.0
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE.0
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_SERVICE_WORKERS.0;
+    }
+    if site {
+        k |= COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE.0;
+    }
+    if k == 0 {
+        let _ = proxy.send_event(UserEvent::Cleared(Ok(())));
+        return Ok(());
+    }
+    let profile = view
+        .webview()
+        .cast::<ICoreWebView2_13>()
+        .and_then(|wv| unsafe { wv.Profile() })
+        .and_then(|p| p.cast::<ICoreWebView2Profile2>())
+        .map_err(|_| "Esta versión de WebView2 no permite borrar datos; actualiza WebView2 Runtime.".to_string())?;
+    let done = ClearBrowsingDataCompletedHandler::create(Box::new(move |hr| {
+        let r = hr.map_err(|e| format!("No se pudieron borrar los datos: {e}"));
+        let _ = proxy.send_event(UserEvent::Cleared(r));
+        Ok(())
+    }));
+    unsafe { profile.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS(k), &done) }
+        .map_err(|e| format!("No se pudieron borrar los datos: {e}"))
 }
 
 /// ¿La pestaña está reproduciendo audio? (no se suspende, igual que en Chrome)

@@ -376,7 +376,33 @@
         minutes(s.suspend_minutes, [[0, 'Nunca'], [5, '5 min'], [10, '10 min'], [30, '30 min'], [60, '1 hora']], (v) => { s.suspend_minutes = v; })),
       el('div', { class: 'row' }, el('label', { textContent: 'Bloquear la bóveda tras' }),
         minutes(s.autolock_minutes, [[5, '5 min'], [15, '15 min'], [30, '30 min'], [60, '1 hora']], (v) => { s.autolock_minutes = v; })),
+      ...buildPrivacy(),
       errBox()].concat([el('span', { hidden: true, _flash: flash, id: 'flash' })]);
+  }
+
+  function buildPrivacy() {
+    const opts = [
+      ['history', 'Historial', true],
+      ['cache', 'Caché e imágenes (incluye service workers; arregla "Problema al cargar" de Drive/Docs)', true],
+      ['cookies', 'Cookies (cierra las sesiones iniciadas)', false],
+      ['site', 'Datos de sitios (almacenamiento local, IndexedDB)', false],
+    ];
+    const boxes = {};
+    const msg = el('span', { class: 'sub', id: 'clear-msg' });
+    const rows = opts.map(([k, label, on]) => {
+      boxes[k] = el('input', { type: 'checkbox', checked: on });
+      return el('div', { class: 'row' }, el('label', {}, boxes[k], ' ' + label));
+    });
+    const go = () => {
+      const pick = Object.fromEntries(Object.entries(boxes).map(([k, b]) => [k, b.checked]));
+      if (!Object.values(pick).some(Boolean)) return;
+      if (pick.cookies && !confirm('Borrar las cookies cierra la sesión en todos los sitios. ¿Continuar?')) return;
+      msg.textContent = 'Borrando…';
+      send({ t: 'clear-data', ...pick });
+    };
+    return [el('h3', { textContent: 'Privacidad' }), ...rows,
+      el('div', { class: 'row' }, btn('Borrar datos de navegación', go), msg),
+      el('p', { textContent: 'Las contraseñas de la bóveda no se borran. Recarga la página después de borrar.', style: 'margin-top:6px' })];
   }
 
   function buildImport() {
@@ -481,6 +507,8 @@
     openPanel,
     suggestions(items) { sug = items; sel = 0; },
     result(r) {
+      const cm = r.action === 'clear-data' && $('clear-msg');
+      if (cm) cm.textContent = r.ok ? '✓ Datos borrados' : '';
       if (!r.ok) return showErr(r.error);
       showErr('');
       if (r.action === 'add' || r.action === 'delete') send({ t: 'vault-list' });

@@ -6,7 +6,7 @@
   if (window.top !== window || window.__navInit) return;
   window.__navInit = true;
 
-  const post = (m) => { try { window.ipc.postMessage(JSON.stringify(m)); } catch (_) {} };
+  const post = (m) => { try { window.chrome.webview.postMessage(JSON.stringify(m)); } catch (_) {} };
   const visible = (el) => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
   const isUserInput = (i) => /^(text|email|tel|)$/.test((i.getAttribute('type') || '').toLowerCase());
   const pwFields = () => [...document.querySelectorAll('input[type=password]')].filter(visible);
