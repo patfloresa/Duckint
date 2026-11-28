@@ -76,6 +76,20 @@
   .dli .prog { height: 4px; background: var(--border); border-radius: 2px; overflow: hidden; margin-top: 5px; }
   .dli .prog i { display: block; height: 100%; background: var(--accent); }
   .dlempty { color: var(--muted); padding: 6px 14px 14px; }
+  /* carpetas de marcadores */
+  select { width: 100%; font: inherit; color: var(--fg); background: var(--input); border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; outline: none; }
+  select:focus { border-color: var(--accent); }
+  .fl { display: block; margin-top: 10px; }
+  .fl span { display: block; color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+  .fit { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 8px; cursor: pointer; }
+  .fit:hover { background: var(--hover); }
+  .fit .ft { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .fit .ed { visibility: hidden; font-size: 14px; }
+  .fit:hover .ed { visibility: visible; }
+  .fav { width: 16px; height: 16px; flex: none; border-radius: 3px; }
+  .fav.l { display: grid; place-items: center; font-size: 10px; font-weight: 700; background: var(--sel); }
+  .ffoot { display: flex; justify-content: space-between; gap: 12px; padding: 8px 14px 12px; border-top: 1px solid var(--border); }
+  .link.danger { color: var(--danger); }
 </style>
 </head>
 <body>
@@ -207,6 +221,65 @@
         el('div', { class: 'actions' }, el('button', { class: 'link', textContent: 'Ver descargas (Ctrl+J)', on: { click: () => send({ t: 'open-panel', name: 'downloads' }) } }))];
     },
 
+    bmedit(s) {
+      const name = el('input', { type: 'text', value: s.title || '', placeholder: 'Nombre', spellcheck: false, on: { keydown: (e) => { if (e.key === 'Enter') go(); } } });
+      const url = el('input', { type: 'text', value: s.url, placeholder: 'https://…', spellcheck: false, on: { keydown: (e) => { if (e.key === 'Enter') go(); }, input: () => showErr('') } });
+      function go() {
+        const u = url.value.trim(), full = u.includes('://') ? u : 'https://' + u;
+        if (!/^https?:\/\/\S+$/i.test(full)) return showErr('La URL tiene que empezar con http:// o https://');
+        send({ t: 'bm-edit', url: s.url, title: name.value, newUrl: u, folder: folder.value });
+      }
+      // Carpeta: «Barra de marcadores» = suelto. Solo se muestra si ya hay carpetas.
+      const folder = el('select', {}, el('option', { value: '', textContent: '★ Barra de marcadores' }),
+        ...(s.folders || []).map((f) => el('option', { value: f, textContent: '📁 ' + f })));
+      folder.value = s.folder || '';
+      setTimeout(() => name.select(), 40);
+      return [head('Editar marcador'), name, url,
+        (s.folders || []).length ? el('label', { class: 'fl' }, el('span', { textContent: 'Carpeta' }), folder) : null,
+        err(),
+        el('div', { class: 'actions' }, btn('Cancelar', close), btn('Guardar', go, true))];
+    },
+
+    // Carpeta abierta desde la barra: sus marcadores, con editar y acciones de la carpeta.
+    folder(s) {
+      const items = (s.items || []).map((b) => el('div', {
+        class: 'fit', title: b.url,
+        on: {
+          click: () => { send({ t: 'open-url', url: b.url }); close(); },
+          auxclick: (e) => { if (e.button === 1) send({ t: 'open-url', url: b.url, newTab: true }); },
+          contextmenu: (e) => { e.preventDefault(); send({ t: 'bm-edit-open', url: b.url }); },
+        },
+      },
+      b.icon ? el('img', { class: 'fav', src: b.icon, alt: '' }) : el('span', { class: 'fav l', textContent: (host(b.url).replace(/^www\./, '')[0] || '•').toUpperCase() }),
+      el('span', { class: 'ft', textContent: b.title || b.url }),
+      el('button', { class: 'x ed', textContent: '✎', title: 'Editar o mover', on: { click: (e) => { e.stopPropagation(); send({ t: 'bm-edit-open', url: b.url }); } } })));
+      // Eliminar en dos pasos; los marcadores no se borran, vuelven a la barra.
+      const del = el('button', { class: 'link danger', textContent: 'Eliminar carpeta' });
+      del.addEventListener('click', () => {
+        if (del.dataset.sure) return send({ t: 'folder-delete', name: s.name });
+        del.dataset.sure = '1';
+        del.textContent = items.length ? '¿Seguro? Sus marcadores vuelven a la barra' : '¿Seguro? Clic otra vez';
+      });
+      return [el('div', {},
+        el('div', { class: 'dlhead' }, el('h1', { textContent: '📁 ' + s.name }),
+          el('button', { class: 'x', textContent: '×', title: 'Cerrar (Esc)', on: { click: close } })),
+        items.length ? el('div', { class: 'dllist' }, ...items)
+          : el('div', { class: 'dlempty', textContent: 'Carpeta vacía. Para mover un marcador aquí: clic derecho sobre él → Carpeta.' }),
+        el('div', { class: 'ffoot' },
+          el('button', { class: 'link', textContent: 'Renombrar', on: { click: () => send({ t: 'folder-ask', old: s.name }) } }),
+          del))];
+    },
+
+    // Nombre de carpeta: nueva (sin old) o renombrar.
+    foldername(s) {
+      const name = el('input', { type: 'text', value: s.old || '', placeholder: 'Nombre de la carpeta', maxLength: 60, spellcheck: false,
+        on: { keydown: (e) => { if (e.key === 'Enter') go(); }, input: () => showErr('') } });
+      const go = () => send({ t: 'folder-save', old: s.old || '', name: name.value });
+      setTimeout(() => name.select(), 40);
+      return [head(s.old ? 'Renombrar carpeta' : '📁 Nueva carpeta'), name, err(),
+        el('div', { class: 'actions' }, btn('Cancelar', close), btn(s.old ? 'Guardar' : 'Crear', go, true))];
+    },
+
     downloads(s) {
       const label = { progress: 'Descargando', paused: 'En pausa', done: 'Completada', failed: 'Falló o se interrumpió', canceled: 'Cancelada' };
       const link = (text, msg, after) => el('button', { class: 'link', textContent: text, on: { click: () => { send(msg); if (after) after(); } } });
@@ -269,7 +342,7 @@
       clearTimeout(timer);
       mode = s.mode;
       const kids = (views[s.mode] || (() => []))(s);
-      root.replaceChildren(['suggest', 'menu', 'find', 'downloads'].includes(s.mode) ? kids[0] : el('div', { class: 'card' }, ...kids));
+      root.replaceChildren(['suggest', 'menu', 'find', 'downloads', 'folder'].includes(s.mode) ? kids[0] : el('div', { class: 'card' }, ...kids));
       report();
       const first = root.querySelector('input');
       if (first) setTimeout(() => first.focus(), 30);

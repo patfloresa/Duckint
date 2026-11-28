@@ -81,10 +81,14 @@ enum PopKind {
     Menu,
     Find,
     Downloads,
+    /// Burbujas ancladas a la barra de marcadores: editar marcador, carpeta abierta, nombre de carpeta.
+    Bar,
 }
 
 /// Ancho de la burbuja de descargas.
 const DL_POPUP_W: f64 = 380.0;
+/// Ancho de las burbujas de la barra de marcadores.
+const BM_POPUP_W: f64 = 320.0;
 
 /// Niveles de zoom de Ctrl+± (los de Chrome).
 const ZOOM_STEPS: &[f64] = &[0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0];
@@ -141,6 +145,7 @@ struct Pending {
 
 struct Paths {
     bookmarks: std::path::PathBuf,
+    folders: std::path::PathBuf,
     session: std::path::PathBuf,
     downloads: std::path::PathBuf,
     settings: std::path::PathBuf,
@@ -197,6 +202,10 @@ struct App {
     /// Último campo de login informado por cada pestaña.
     fields: HashMap<u64, (f64, f64, f64, f64)>,
     bookmarks: Vec<Bookmark>,
+    /// Carpetas de marcadores, en orden. Un marcador con `folder` vacío va suelto en la barra.
+    folders: Vec<String>,
+    /// Carpeta mostrada en la burbuja de la barra (para que otro clic la cierre).
+    open_folder: Option<String>,
     history: History,
     favicons: favicons::Favicons,
     downloads: Vec<Download>,
@@ -255,6 +264,7 @@ fn main() {
 
     let paths = Paths {
         bookmarks: roaming.join("bookmarks.json"),
+        folders: roaming.join("bookmark-folders.json"),
         session: browsing.join("session.json"),
         downloads: browsing.join("downloads.json"),
         settings: roaming.join("settings.json"),
@@ -345,6 +355,8 @@ fn main() {
         last_fill: None,
         fields: HashMap::new(),
         bookmarks: store::load(&paths.bookmarks),
+        folders: store::load(&paths.folders),
+        open_folder: None,
         history: History::load(browsing.join("history.json")),
         favicons: favicons::Favicons::load(browsing.join("favicons.json")),
         downloads: dl_list,
@@ -475,7 +487,8 @@ impl App {
             let _ = v.set_bounds(self.content_rect());
             let _ = v.set_visible(!self.panel);
         }
-        if matches!(self.popup.kind, Some(k) if k != PopKind::Suggest) && !self.popup.center {
+        // La de sugerencias y la de editar marcador siguen ancladas a su elemento; el resto, a la derecha.
+        if matches!(self.popup.kind, Some(k) if k != PopKind::Suggest && k != PopKind::Bar) && !self.popup.center {
             self.popup.x = (w - self.popup.w - 8.0).max(0.0);
         }
         self.place_popup();
@@ -519,7 +532,8 @@ impl App {
             (fx - FIELD_GAP - self.popup.w, y)
         } else {
             // Sin espacio a la izquierda: como burbuja del navegador, arriba a la derecha.
-            (self.popup.x, POPUP_Y)
+            // Editar marcador: justo bajo la barra de marcadores, debajo del marcador.
+            (self.popup.x, if self.popup.kind == Some(PopKind::Bar) { TOOLBAR_H + 2.0 } else { POPUP_Y })
         };
         let _ = self.popup_view.set_bounds(rect(x, y, self.popup.w, self.popup.h));
         let s = self.window.scale_factor();
@@ -547,6 +561,14 @@ impl App {
                 self.find_clear(); // quita los resaltados de la página
             }
         }
+    }
+
+    /// Burbuja bajo la barra de marcadores, alineada con el elemento en `x` y siempre dentro de la ventana.
+    fn bar_popup(&mut self, state: Value, x: f64) {
+        let (w, _) = logical_size(&self.window);
+        let x = x.clamp(8.0, (w - BM_POPUP_W - 8.0).max(8.0));
+        self.open_folder = None;
+        self.show_popup(PopKind::Bar, state, true, Some((x, BM_POPUP_W)));
     }
 
     fn toggle_downloads(&mut self) {
@@ -1125,7 +1147,7 @@ impl App {
                 }
             }
             "page-click" => {
-                if is_active && matches!(self.popup.kind, Some(PopKind::Suggest | PopKind::Menu | PopKind::Downloads)) {
+                if is_active && matches!(self.popup.kind, Some(PopKind::Suggest | PopKind::Menu | PopKind::Downloads | PopKind::Bar)) {
                     self.hide_popup();
                 }
             }
@@ -1308,7 +1330,7 @@ impl App {
                 }
             }
             "toolbar-click" => {
-                if matches!(self.popup.kind, Some(PopKind::Menu | PopKind::Downloads)) {
+                if matches!(self.popup.kind, Some(PopKind::Menu | PopKind::Downloads | PopKind::Bar)) {
                     self.hide_popup();
                 }
             }
@@ -1441,11 +1463,97 @@ impl App {
                 if !guard::web_url(&new_url) {
                     return;
                 }
+                // Sin "folder" (panel de marcadores) la carpeta no cambia; una inexistente no se acepta.
+                let folder = v.get("folder").and_then(|f| f.as_str()).map(|f| f.to_string());
+                let folder = folder.filter(|f| f.is_empty() || self.folders.contains(f));
                 if let Some(b) = self.bookmarks.iter_mut().find(|b| b.url == old) {
                     b.title = if title.is_empty() { new_url.clone() } else { title };
                     b.url = new_url;
+                    if let Some(f) = folder {
+                        b.folder = f;
+                    }
                     store::save(&self.paths.bookmarks, &self.bookmarks);
                 }
+                if self.popup.kind == Some(PopKind::Bar) {
+                    self.hide_popup();
+                }
+                self.render();
+            }
+            // Clic derecho en un marcador (barra o carpeta abierta): burbuja de edición.
+            "bm-edit-open" => {
+                let url = take_str(&mut v, "url");
+                let Some(b) = self.bookmarks.iter().find(|b| b.url == url) else { return };
+                let state = json!({ "mode": "bmedit", "url": b.url, "title": b.title, "folder": b.folder, "folders": self.folders });
+                let x = v["x"].as_f64().unwrap_or(self.popup.x); // sin x: desde otra burbuja, en el mismo lugar
+                self.bar_popup(state, x);
+            }
+
+            // --- carpetas de marcadores ---
+            "folder-open" => {
+                let name = take_str(&mut v, "name");
+                if !self.folders.contains(&name) {
+                    return;
+                }
+                // Segundo clic en la misma carpeta: se cierra.
+                if self.popup.kind == Some(PopKind::Bar) && self.open_folder.as_deref() == Some(name.as_str()) {
+                    self.hide_popup();
+                    return;
+                }
+                let items: Vec<Value> = self
+                    .bookmarks
+                    .iter()
+                    .filter(|b| b.folder == name)
+                    .map(|b| json!({ "title": b.title, "url": b.url, "icon": self.favicons.get(&b.url) }))
+                    .collect();
+                let state = json!({ "mode": "folder", "name": name, "items": items });
+                let x = v["x"].as_f64().unwrap_or(self.popup.x); // sin x: desde otra burbuja, en el mismo lugar
+                self.bar_popup(state, x);
+                self.open_folder = Some(name);
+            }
+            "folder-ask" => {
+                // Nueva carpeta, o renombrar una ("old"): misma burbuja con un campo.
+                let old = take_str(&mut v, "old");
+                let state = json!({ "mode": "foldername", "old": old });
+                let x = v["x"].as_f64().unwrap_or(self.popup.x); // sin x: desde otra burbuja, en el mismo lugar
+                self.bar_popup(state, x);
+            }
+            "folder-save" => {
+                let old = take_str(&mut v, "old");
+                let name: String = take_str(&mut v, "name").trim().chars().take(60).collect();
+                let r = if name.is_empty() {
+                    Err("Ponle un nombre a la carpeta".to_string())
+                } else if name != old && self.folders.contains(&name) {
+                    Err("Ya hay una carpeta con ese nombre".to_string())
+                } else {
+                    Ok(())
+                };
+                if r.is_err() {
+                    self.pop_result(&r);
+                    return;
+                }
+                if old.is_empty() {
+                    self.folders.push(name);
+                } else if let Some(f) = self.folders.iter_mut().find(|f| **f == old) {
+                    *f = name.clone();
+                    for b in self.bookmarks.iter_mut().filter(|b| b.folder == old) {
+                        b.folder = name.clone();
+                    }
+                    store::save(&self.paths.bookmarks, &self.bookmarks);
+                }
+                store::save(&self.paths.folders, &self.folders);
+                self.hide_popup();
+                self.render();
+            }
+            "folder-delete" => {
+                // Los marcadores no se pierden: vuelven sueltos a la barra.
+                let name = take_str(&mut v, "name");
+                self.folders.retain(|f| *f != name);
+                for b in self.bookmarks.iter_mut().filter(|b| b.folder == name) {
+                    b.folder.clear();
+                }
+                store::save(&self.paths.folders, &self.folders);
+                store::save(&self.paths.bookmarks, &self.bookmarks);
+                self.hide_popup();
                 self.render();
             }
 
@@ -1782,7 +1890,7 @@ impl App {
         } else {
             let title = self.tabs[self.active].title.clone();
             let url = clean_url(&url);
-            self.bookmarks.push(Bookmark { title: if title.is_empty() { url.clone() } else { title }, url });
+            self.bookmarks.push(Bookmark { title: if title.is_empty() { url.clone() } else { title }, url, folder: String::new() });
         }
         store::save(&self.paths.bookmarks, &self.bookmarks);
         self.render();
@@ -1871,7 +1979,8 @@ impl App {
             "tabs": tabs,
             "url": if tab.url == NEW_TAB { String::new() } else { url.clone() },
             "bookmarked": self.is_bookmarked(&url),
-            "bookmarks": self.bookmarks.iter().map(|b| json!({ "title": b.title, "url": b.url, "icon": self.favicons.get(&b.url) })).collect::<Vec<_>>(),
+            "bookmarks": self.bookmarks.iter().map(|b| json!({ "title": b.title, "url": b.url, "folder": b.folder, "icon": self.favicons.get(&b.url) })).collect::<Vec<_>>(),
+            "folders": self.folders,
             "vault": self.vault_state(),
             "creds": self.creds_for(&origin),
             "downloads": self.downloads.iter().take(100).collect::<Vec<_>>(),

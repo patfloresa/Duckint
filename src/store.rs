@@ -7,6 +7,9 @@ use std::path::Path;
 pub struct Bookmark {
     pub title: String,
     pub url: String,
+    /// Carpeta (nombre); vacío = suelto en la barra. Los marcadores viejos no lo traen.
+    #[serde(default)]
+    pub folder: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

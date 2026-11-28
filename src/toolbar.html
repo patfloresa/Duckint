@@ -76,6 +76,15 @@
     border-bottom: 1px solid var(--border); overflow: hidden; }
   #bmbar button { display: inline-flex; align-items: center; gap: 6px; max-width: 170px; padding: 2px 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
   #bmbar .empty { color: var(--muted); font-size: 12px; }
+  /* carpetas: fondo tintado con el acento y ▾, para distinguirlas de un marcador */
+  #bmbar button.fold { font-weight: 600; border-radius: 6px; background: color-mix(in srgb, var(--accent) 12%, transparent); }
+  #bmbar button.fold:hover { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+  #bmbar .fold .ficon { font-size: 13px; line-height: 1; }
+  #bmbar .fold .fname { overflow: hidden; text-overflow: ellipsis; }
+  #bmbar .fold .fcaret { font-size: 10px; opacity: .7; }
+  #bmbar .bmsep { flex: none; width: 1px; height: 16px; margin: 0 4px; background: var(--border); }
+  #bmbar button.addfold { margin-left: auto; flex: none; color: var(--muted); }
+  #bmbar button.addfold:hover { color: var(--fg); }
 
   #overlay { position: fixed; inset: 102px 0 0 0; background: var(--overlay); display: none; align-items: flex-start; justify-content: center; padding-top: 28px; }
   #overlay.open { display: flex; }
@@ -99,6 +108,7 @@
   .list li.click:hover { background: var(--hover); }
   .list li .info { flex: 1; min-width: 0; }
   .list li .info div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .list li.bmgroup { padding: 14px 4px 6px; font-weight: 600; border-bottom: 2px solid var(--border); }
   .list li.bmedit .info { display: flex; flex-direction: column; gap: 4px; }
   .list li.bmedit .info input { width: 100%; box-sizing: border-box; }
   .list li.bmedit .info .err { margin-top: 0; min-height: 0; }
@@ -305,15 +315,33 @@
     $('dl').classList.toggle('busy', active > 0);
     $('dlcount').textContent = active;
 
-    $('bmbar').replaceChildren(...(S.bookmarks.length ? S.bookmarks.map((b) => el('button', {
-      title: b.url,
+    // Barra: carpetas primero (📁 ▾, abren una burbuja con su contenido), luego los marcadores sueltos.
+    const xOf = (e) => e.currentTarget.getBoundingClientRect().left;
+    const folders = S.folders || [];
+    const loose = S.bookmarks.filter((b) => !b.folder || !folders.includes(b.folder));
+    const folderBtns = folders.map((f) => {
+      const n = S.bookmarks.filter((b) => b.folder === f).length;
+      return el('button', {
+        class: 'fold', title: f + ' · ' + n + (n === 1 ? ' marcador' : ' marcadores'),
+        // Sin toolbar-click: el segundo clic cierra la carpeta en vez de reabrirla.
+        on: { mousedown: (e) => e.stopPropagation(), click: (e) => send({ t: 'folder-open', name: f, x: xOf(e) }),
+          contextmenu: (e) => { e.preventDefault(); send({ t: 'folder-open', name: f, x: xOf(e) }); } },
+      }, el('span', { class: 'ficon', textContent: '📁' }), el('span', { class: 'fname', textContent: f }), el('span', { class: 'fcaret', textContent: '▾' }));
+    });
+    const bmBtns = loose.map((b) => el('button', {
+      title: b.url + '\nClic derecho: editar',
       on: {
         click: () => send({ t: 'open-url', url: b.url }),
         auxclick: (e) => { if (e.button === 1) send({ t: 'open-url', url: b.url, newTab: true }); },
-        // Clic derecho: abre el panel de marcadores con este ya en edición.
-        contextmenu: (e) => { e.preventDefault(); bmEdit = { url: b.url, title: b.title || '', newUrl: b.url }; openPanel('bookmarks'); },
+        // Clic derecho: burbuja de edición justo debajo de este marcador.
+        contextmenu: (e) => { e.preventDefault(); send({ t: 'bm-edit-open', url: b.url, x: xOf(e) }); },
       },
-    }, favEl(b.icon, b.url), el('span', { textContent: b.title || b.url, style: 'overflow:hidden;text-overflow:ellipsis' }))) : [el('span', { class: 'empty', textContent: 'Sin marcadores: usa ☆ para guardar la página actual' })]));
+    }, favEl(b.icon, b.url), el('span', { textContent: b.title || b.url, style: 'overflow:hidden;text-overflow:ellipsis' })));
+    const sep = folderBtns.length && bmBtns.length ? [el('span', { class: 'bmsep' })] : [];
+    const empty = !folderBtns.length && !bmBtns.length ? [el('span', { class: 'empty', textContent: 'Sin marcadores: usa ☆ para guardar la página actual' })] : [];
+    const addFolder = el('button', { class: 'addfold', title: 'Nueva carpeta de marcadores', textContent: '＋ Carpeta',
+      on: { click: (e) => send({ t: 'folder-ask', x: xOf(e) }) } });
+    $('bmbar').replaceChildren(...folderBtns, ...sep, ...bmBtns, ...empty, addFolder);
 
     if (panelName === 'downloads') fillDownloads();
     if (panelName === 'bookmarks') fillBookmarks();
@@ -427,12 +455,22 @@
   function fillBookmarks() {
     const list = $('bmlist'); if (!list) return;
     if (bmEdit && !S.bookmarks.some((b) => b.url === bmEdit.url)) bmEdit = null;
-    list.replaceChildren(...(S.bookmarks.length ? S.bookmarks.map((b) => bmEdit && bmEdit.url === b.url ? bmEditRow(b) : el('li', { class: 'click', on: { click: () => { send({ t: 'open-url', url: b.url }); closePanel(); } } },
+    const row = (b) => bmEdit && bmEdit.url === b.url ? bmEditRow(b) : el('li', { class: 'click', on: { click: () => { send({ t: 'open-url', url: b.url }); closePanel(); } } },
       favEl(b.icon, b.url),
       el('div', { class: 'info' }, el('div', { textContent: b.title || b.url }), el('div', { class: 'sub', textContent: b.url })),
       el('button', { textContent: 'Editar', on: { click: (e) => { e.stopPropagation(); bmEdit = { url: b.url, title: b.title || '', newUrl: b.url }; fillBookmarks(); } } }),
-      el('button', { class: 'del', textContent: 'Quitar', on: { click: (e) => { e.stopPropagation(); send({ t: 'bm-remove', url: b.url }); } } })))
-      : [el('li', {}, el('span', { class: 'sub', textContent: 'Todavía no hay marcadores.' }))]));
+      el('button', { class: 'del', textContent: 'Quitar', on: { click: (e) => { e.stopPropagation(); send({ t: 'bm-remove', url: b.url }); } } }));
+    // Agrupados: una sección por carpeta (aunque esté vacía) y al final los sueltos de la barra.
+    const folders = S.folders || [];
+    const head = (text) => el('li', { class: 'bmgroup' }, el('span', { textContent: text }));
+    const out = [];
+    for (const f of folders) {
+      const inside = S.bookmarks.filter((b) => b.folder === f);
+      out.push(head('📁 ' + f + ' (' + inside.length + ')'), ...(inside.length ? inside.map(row) : [el('li', {}, el('span', { class: 'sub', textContent: 'Carpeta vacía: mueve marcadores aquí desde «Editar» en la barra (clic derecho).' }))]));
+    }
+    const loose = S.bookmarks.filter((b) => !b.folder || !folders.includes(b.folder));
+    if (loose.length) out.push(...(folders.length ? [head('Barra de marcadores')] : []), ...loose.map(row));
+    list.replaceChildren(...(out.length ? out : [el('li', {}, el('span', { class: 'sub', textContent: 'Todavía no hay marcadores.' }))]));
   }
 
   function fillDownloads() {

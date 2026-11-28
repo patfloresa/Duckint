@@ -266,7 +266,7 @@ fn walk_bookmarks(node: &Value, out: &mut Vec<Bookmark>) {
         Some("url") => {
             if let Some(url) = node["url"].as_str().filter(|u| u.starts_with("http") || u.starts_with("file:")) {
                 let title = node["name"].as_str().unwrap_or("").to_string();
-                out.push(Bookmark { title: if title.is_empty() { url.to_string() } else { title }, url: url.to_string() });
+                out.push(Bookmark { title: if title.is_empty() { url.to_string() } else { title }, url: url.to_string(), folder: String::new() });
             }
         }
         _ => {
