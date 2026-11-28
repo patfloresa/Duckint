@@ -64,6 +64,8 @@ enum UserEvent {
     Cleared(Result<(), String>),
     /// Cambió el zoom de una pestaña (Ctrl+rueda, Ctrl+±, o lo fijó el navegador).
     Zoom { tab: u64, factor: f64 },
+    /// Un video (u otro elemento) entró o salió de pantalla completa (requestFullscreen).
+    FullScreen { tab: u64, on: bool },
     /// URLs que llegan de otra ejecución de Duckint (p. ej. enlace abierto desde otra aplicación).
     External(Vec<String>),
     /// Terminó la descarga de las listas de bloqueo.
@@ -206,6 +208,8 @@ struct App {
     folders: Vec<String>,
     /// Carpeta mostrada en la burbuja de la barra (para que otro clic la cierre).
     open_folder: Option<String>,
+    /// Pestaña con un elemento en pantalla completa: la ventana ocupa el monitor y la barra se oculta.
+    fullscreen: Option<u64>,
     history: History,
     favicons: favicons::Favicons,
     downloads: Vec<Download>,
@@ -357,6 +361,7 @@ fn main() {
         bookmarks: store::load(&paths.bookmarks),
         folders: store::load(&paths.folders),
         open_folder: None,
+        fullscreen: None,
         history: History::load(browsing.join("history.json")),
         favicons: favicons::Favicons::load(browsing.join("favicons.json")),
         downloads: dl_list,
@@ -472,10 +477,47 @@ impl App {
 
     fn content_rect(&self) -> Rect {
         let (w, h) = logical_size(&self.window);
+        if self.fullscreen.is_some() {
+            return rect(0.0, 0.0, w, h);
+        }
         rect(0.0, TOOLBAR_H, w, h - TOOLBAR_H)
     }
 
+    /// Pantalla completa pedida por la página (YouTube, reproductores…): ventana a todo el monitor,
+    /// sin barra, y la página ocupando todo. Al salir (Esc o el botón del reproductor) vuelve como estaba.
+    fn on_fullscreen(&mut self, tab: u64, on: bool) {
+        let active = self.tabs.get(self.active).map(|t| t.id);
+        if on {
+            if active != Some(tab) {
+                return;
+            }
+            self.hide_popup();
+            self.fullscreen = Some(tab);
+            self.window.set_fullscreen(Some(tao::window::Fullscreen::Borderless(None)));
+        } else {
+            if self.fullscreen != Some(tab) {
+                return;
+            }
+            self.fullscreen = None;
+            self.window.set_fullscreen(None);
+        }
+        let _ = self.toolbar.set_visible(self.fullscreen.is_none());
+        self.layout();
+        if let Some(v) = self.active_view() {
+            raise(v);
+            let _ = v.focus();
+        }
+    }
+
     fn layout(&mut self) {
+        // Se cambió o cerró la pestaña que estaba en pantalla completa: se sale.
+        if let Some(fs) = self.fullscreen {
+            if self.tabs.get(self.active).map(|t| t.id) != Some(fs) {
+                self.fullscreen = None;
+                self.window.set_fullscreen(None);
+                let _ = self.toolbar.set_visible(true);
+            }
+        }
         let (w, h) = logical_size(&self.window);
         let max = self.window.is_maximized();
         if max != self.maximized {
@@ -683,6 +725,7 @@ impl App {
         guard::hook_external_schemes(&view.webview());
         guard::lock_settings(&view.webview());
         hook_zoom(&view, self.proxy.clone(), id);
+        hook_fullscreen(&view.webview(), self.proxy.clone(), id);
         if self.settings.adblock {
             adblock::hook(&view.webview(), self.adblock.clone()); // vista nueva: siempre sin filtro previo
             self.adblock_hooked.insert(id);
@@ -996,6 +1039,7 @@ impl App {
                 }
             }
             UserEvent::Zoom { tab, factor } => self.on_zoom(tab, factor),
+            UserEvent::FullScreen { tab, on } => self.on_fullscreen(tab, on),
             UserEvent::External(urls) => self.on_external(urls),
             UserEvent::AdblockLists(r) => match r {
                 Ok(()) => self.build_adblock(),
@@ -2152,6 +2196,23 @@ fn hook_zoom(view: &WebView, proxy: EventLoopProxy<UserEvent>, tab: u64) {
     let mut token = 0i64;
     unsafe {
         let _ = controller.add_ZoomFactorChanged(&handler, &mut token);
+    }
+}
+
+fn hook_fullscreen(webview: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2, proxy: EventLoopProxy<UserEvent>, tab: u64) {
+    use webview2_com::ContainsFullScreenElementChangedEventHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
+    let handler = ContainsFullScreenElementChangedEventHandler::create(Box::new(move |sender: Option<ICoreWebView2>, _| {
+        if let Some(w) = sender {
+            let mut on = Default::default();
+            unsafe { w.ContainsFullScreenElement(&mut on)? };
+            let _ = proxy.send_event(UserEvent::FullScreen { tab, on: on.as_bool() });
+        }
+        Ok(())
+    }));
+    let mut token = 0i64;
+    unsafe {
+        let _ = webview.add_ContainsFullScreenElementChanged(&handler, &mut token);
     }
 }
 
