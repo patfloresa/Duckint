@@ -278,7 +278,7 @@ fn main() {
         local_main: local_main.clone(),
     };
     let settings: Settings = store::load(&paths.settings);
-    let opts = ViewOpts { private };
+    let opts = ViewOpts { private, gpu: settings.gpu };
 
     let window = WindowBuilder::new()
         .with_title(if private { "Duckint (privada)" } else { "Duckint" })
@@ -517,6 +517,14 @@ impl App {
                 self.window.set_fullscreen(None);
                 let _ = self.toolbar.set_visible(true);
             }
+        }
+        // Minimizada: la pestaña activa se oculta para que WebView2 deje de dibujar y animar
+        // (Microsoft lo recomienda; minimizar no lo hace solo). Al restaurar llega otro Resized.
+        if self.window.is_minimized() {
+            if let Some(v) = self.active_view() {
+                let _ = v.set_visible(false);
+            }
+            return;
         }
         let (w, h) = logical_size(&self.window);
         let max = self.window.is_maximized();
@@ -2118,13 +2126,23 @@ impl App {
 /// con opciones de entorno distintas a las del resto).
 struct ViewOpts {
     private: bool,
+    /// Aceleración por hardware (configuración); se lee al arrancar.
+    gpu: bool,
 }
+
+/// Lo que wry pone por defecto: al pasar argumentos propios se reemplaza, así que se repite.
+const WRY_DEFAULT_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
 
 const PRIVATE_PREFIX: &str = "Duckint-privada-";
 
 fn web_builder<'a>(ctx: &'a mut WebContext, opts: &ViewOpts) -> WebViewBuilder<'a> {
-    WebViewBuilder::new_with_web_context(ctx)
-        .with_incognito(opts.private)
+    let b = WebViewBuilder::new_with_web_context(ctx).with_incognito(opts.private);
+    if opts.gpu {
+        b
+    } else {
+        // Sin GPU: todo (incluido el video) lo dibuja y decodifica la CPU.
+        b.with_additional_browser_args(&format!("{WRY_DEFAULT_ARGS} --disable-gpu"))
+    }
 }
 
 /// Borra perfiles de ventanas privadas que quedaron de ejecuciones anteriores (su proceso ya no existe).

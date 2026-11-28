@@ -50,6 +50,8 @@ pub struct Settings {
     pub autolock_minutes: u64,
     /// Bloqueo de anuncios y rastreadores (motor adblock de Brave con EasyList + EasyPrivacy).
     pub adblock: bool,
+    /// Aceleración por hardware de WebView2. Se aplica al reiniciar Duckint.
+    pub gpu: bool,
 }
 
 impl Default for Settings {
@@ -62,6 +64,7 @@ impl Default for Settings {
             suspend_minutes: 10,
             autolock_minutes: 15,
             adblock: false,
+            gpu: true,
         }
     }
 }
