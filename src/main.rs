@@ -738,7 +738,8 @@ impl App {
             self.window.set_minimized(false);
         }
         self.window.set_focus();
-        for u in urls {
+        // Llegan de otros programas: solo http(s), como las pestañas pedidas por páginas.
+        for u in urls.into_iter().filter(|u| guard::web_url(u)) {
             self.new_tab(&u);
         }
     }
