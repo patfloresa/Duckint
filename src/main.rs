@@ -1403,6 +1403,24 @@ impl App {
                 store::save(&self.paths.bookmarks, &self.bookmarks);
                 self.render();
             }
+            // Renombrar y/o cambiar la URL. La URL nueva solo puede ser http(s), como las demás que abre.
+            "bm-edit" => {
+                let old = take_str(&mut v, "url");
+                let title = take_str(&mut v, "title").trim().to_string();
+                let mut new_url = take_str(&mut v, "newUrl").trim().to_string();
+                if !new_url.contains("://") {
+                    new_url = format!("https://{new_url}");
+                }
+                if !guard::web_url(&new_url) {
+                    return;
+                }
+                if let Some(b) = self.bookmarks.iter_mut().find(|b| b.url == old) {
+                    b.title = if title.is_empty() { new_url.clone() } else { title };
+                    b.url = new_url;
+                    store::save(&self.paths.bookmarks, &self.bookmarks);
+                }
+                self.render();
+            }
 
             // --- importar desde Brave ---
             "import" => {

@@ -99,6 +99,9 @@
   .list li.click:hover { background: var(--hover); }
   .list li .info { flex: 1; min-width: 0; }
   .list li .info div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .list li.bmedit .info { display: flex; flex-direction: column; gap: 4px; }
+  .list li.bmedit .info input { width: 100%; box-sizing: border-box; }
+  .list li.bmedit .info .err { margin-top: 0; min-height: 0; }
   .list li .sub { color: var(--muted); font-size: 12px; }
   .list li .time { color: var(--muted); font-size: 12px; width: 42px; flex: none; }
   .list li button { padding: 4px 8px; font-size: 12px; }
@@ -386,11 +389,43 @@
     return [];
   }
 
+  // Marcador en edición: el borrador sobrevive a los render() que llegan mientras se escribe.
+  let bmEdit = null;
+  function bmEditRow(b) {
+    const d = bmEdit;
+    const msg = el('div', { class: 'err', textContent: d.err || '' });
+    const saveEdit = () => {
+      const url = d.newUrl.trim(), full = url.includes('://') ? url : 'https://' + url;
+      if (!/^https?:\/\/\S+$/i.test(full)) { d.err = 'La URL tiene que empezar con http:// o https://'; msg.textContent = d.err; return; }
+      send({ t: 'bm-edit', url: b.url, title: d.title, newUrl: url });
+      bmEdit = null;
+    };
+    const cancel = () => { bmEdit = null; fillBookmarks(); };
+    const keys = (e) => { if (e.key === 'Enter') saveEdit(); else if (e.key === 'Escape') { e.stopPropagation(); cancel(); } };
+    const title = el('input', { type: 'text', value: d.title, placeholder: 'Nombre', on: { input: (e) => { d.title = e.target.value; }, focus: () => { d.field = 'title'; }, keydown: keys } });
+    const url = el('input', { type: 'text', value: d.newUrl, placeholder: 'https://…', on: { input: (e) => { d.newUrl = e.target.value; d.err = ''; msg.textContent = ''; }, focus: () => { d.field = 'url'; }, keydown: keys } });
+    // Primera vez: nombre seleccionado. Si un render() rehízo la fila, el cursor vuelve al campo donde estaba.
+    const first = !d.field;
+    setTimeout(() => {
+      const f = d.field === 'url' ? url : title;
+      if (!f.isConnected) return;
+      f.focus();
+      if (first) f.select(); else f.setSelectionRange(f.value.length, f.value.length);
+    });
+    return el('li', { class: 'bmedit' },
+      favEl(b.icon, b.url),
+      el('div', { class: 'info' }, title, url, msg),
+      el('button', { textContent: 'Guardar', on: { click: saveEdit } }),
+      el('button', { textContent: 'Cancelar', on: { click: cancel } }));
+  }
+
   function fillBookmarks() {
     const list = $('bmlist'); if (!list) return;
-    list.replaceChildren(...(S.bookmarks.length ? S.bookmarks.map((b) => el('li', { class: 'click', on: { click: () => { send({ t: 'open-url', url: b.url }); closePanel(); } } },
+    if (bmEdit && !S.bookmarks.some((b) => b.url === bmEdit.url)) bmEdit = null;
+    list.replaceChildren(...(S.bookmarks.length ? S.bookmarks.map((b) => bmEdit && bmEdit.url === b.url ? bmEditRow(b) : el('li', { class: 'click', on: { click: () => { send({ t: 'open-url', url: b.url }); closePanel(); } } },
       favEl(b.icon, b.url),
       el('div', { class: 'info' }, el('div', { textContent: b.title || b.url }), el('div', { class: 'sub', textContent: b.url })),
+      el('button', { textContent: 'Editar', on: { click: (e) => { e.stopPropagation(); bmEdit = { url: b.url, title: b.title || '', newUrl: b.url }; fillBookmarks(); } } }),
       el('button', { class: 'del', textContent: 'Quitar', on: { click: (e) => { e.stopPropagation(); send({ t: 'bm-remove', url: b.url }); } } })))
       : [el('li', {}, el('span', { class: 'sub', textContent: 'Todavía no hay marcadores.' }))]));
   }
