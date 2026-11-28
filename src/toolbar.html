@@ -307,7 +307,12 @@
 
     $('bmbar').replaceChildren(...(S.bookmarks.length ? S.bookmarks.map((b) => el('button', {
       title: b.url,
-      on: { click: () => send({ t: 'open-url', url: b.url }), auxclick: (e) => { if (e.button === 1) send({ t: 'open-url', url: b.url, newTab: true }); } },
+      on: {
+        click: () => send({ t: 'open-url', url: b.url }),
+        auxclick: (e) => { if (e.button === 1) send({ t: 'open-url', url: b.url, newTab: true }); },
+        // Clic derecho: abre el panel de marcadores con este ya en edición.
+        contextmenu: (e) => { e.preventDefault(); bmEdit = { url: b.url, title: b.title || '', newUrl: b.url }; openPanel('bookmarks'); },
+      },
     }, favEl(b.icon, b.url), el('span', { textContent: b.title || b.url, style: 'overflow:hidden;text-overflow:ellipsis' }))) : [el('span', { class: 'empty', textContent: 'Sin marcadores: usa ☆ para guardar la página actual' })]));
 
     if (panelName === 'downloads') fillDownloads();
@@ -583,6 +588,8 @@
   $('reload').onclick = () => send({ t: 'reload' });
   $('key').onclick = () => send({ t: 'key-click' });
   $('zoom').onclick = () => send({ t: 'zoom-reset' });
+  // Como ⋮: sin toolbar-click, para que el segundo clic cierre la burbuja en vez de reabrirla.
+  $('dl').addEventListener('mousedown', (e) => e.stopPropagation());
   $('dl').onclick = () => send({ t: 'open-panel', name: 'downloads' });
   $('star').onclick = () => send({ t: 'bm-toggle' });
   const addr = $('addr');
@@ -614,7 +621,7 @@
     if (e.ctrlKey && k === 'w') { e.preventDefault(); send({ t: 'key', k: 'w' }); }
     if (e.ctrlKey && k === 'l') { e.preventDefault(); addr.focus(); }
     if (e.ctrlKey && k === 'h') { e.preventDefault(); openPanel('history'); }
-    if (e.ctrlKey && k === 'j') { e.preventDefault(); openPanel('downloads'); }
+    if (e.ctrlKey && k === 'j') { e.preventDefault(); closePanel(); send({ t: 'open-panel', name: 'downloads' }); }
     if (e.ctrlKey && !e.shiftKey && k === 'f') { e.preventDefault(); send({ t: 'find-open' }); }
     if (e.ctrlKey && e.shiftKey && k === 'n') { e.preventDefault(); send({ t: 'private' }); }
     // Zoom de la página con el foco en la barra (en la página lo maneja WebView2).

@@ -80,7 +80,11 @@ enum PopKind {
     Download,
     Menu,
     Find,
+    Downloads,
 }
+
+/// Ancho de la burbuja de descargas.
+const DL_POPUP_W: f64 = 380.0;
 
 /// Niveles de zoom de Ctrl+± (los de Chrome).
 const ZOOM_STEPS: &[f64] = &[0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0];
@@ -472,7 +476,7 @@ impl App {
             let _ = v.set_visible(!self.panel);
         }
         if matches!(self.popup.kind, Some(k) if k != PopKind::Suggest) && !self.popup.center {
-            self.popup.x = (w - POPUP_W - 8.0).max(0.0);
+            self.popup.x = (w - self.popup.w - 8.0).max(0.0);
         }
         self.place_popup();
     }
@@ -543,6 +547,24 @@ impl App {
                 self.find_clear(); // quita los resaltados de la página
             }
         }
+    }
+
+    fn toggle_downloads(&mut self) {
+        if self.popup.kind == Some(PopKind::Downloads) {
+            self.hide_popup();
+            return;
+        }
+        let (w, _) = logical_size(&self.window);
+        let state = self.downloads_state();
+        self.show_popup(PopKind::Downloads, state, false, Some(((w - DL_POPUP_W - 8.0).max(0.0), DL_POPUP_W)));
+    }
+
+    fn downloads_state(&self) -> Value {
+        json!({
+            "mode": "downloads",
+            "downloads": self.downloads.iter().take(100).collect::<Vec<_>>(),
+            "dlDir": self.dl_hook.dir.display().to_string(),
+        })
     }
 
     fn popup_call(&self, js: &str) {
@@ -1103,7 +1125,7 @@ impl App {
                 }
             }
             "page-click" => {
-                if is_active && matches!(self.popup.kind, Some(PopKind::Suggest | PopKind::Menu)) {
+                if is_active && matches!(self.popup.kind, Some(PopKind::Suggest | PopKind::Menu | PopKind::Downloads)) {
                     self.hide_popup();
                 }
             }
@@ -1128,7 +1150,7 @@ impl App {
                     "w" => self.close_tab(tab),
                     "l" => self.focus_address(),
                     "h" => self.ui_call("ui.openPanel('history')"),
-                    "j" => self.ui_call("ui.openPanel('downloads')"),
+                    "j" => self.toggle_downloads(),
                     "f" => self.find_open(),
                     "n" => open_private_window(),
                     _ => {}
@@ -1286,7 +1308,7 @@ impl App {
                 }
             }
             "toolbar-click" => {
-                if self.popup.kind == Some(PopKind::Menu) {
+                if matches!(self.popup.kind, Some(PopKind::Menu | PopKind::Downloads)) {
                     self.hide_popup();
                 }
             }
@@ -1300,6 +1322,11 @@ impl App {
             }
             "open-panel" => {
                 let name = take_str(&mut v, "name");
+                if name == "downloads" {
+                    // Descargas: burbuja sobre la página (no el panel que tapa todo). Otro clic la cierra.
+                    self.toggle_downloads();
+                    return;
+                }
                 self.hide_popup();
                 if name == "passwords" && !self.vault.is_unlocked() {
                     let create = !self.vault.exists();
@@ -1858,6 +1885,10 @@ impl App {
         });
         self.ui_call(&format!("ui.render({state})"));
         self.popup_call(&format!("pop.accent({})", json!(self.settings.accent)));
+        // Burbuja de descargas abierta: se refresca con el progreso.
+        if self.popup.kind == Some(PopKind::Downloads) {
+            self.popup_call(&format!("pop.update({})", self.downloads_state()));
+        }
     }
 
     fn ui_call(&self, js: &str) {
