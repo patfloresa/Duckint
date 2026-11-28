@@ -27,9 +27,18 @@ Estado al 2026-11-26 y lo que queda por hacer.
 
 ## Pendiente (por prioridad)
 
-1. **Medir a lo largo del día** (opcional; la foto puntual ya está en «Decisión: motor») con Teams, WhatsApp Web y Jira fijadas, usando `tools\medir-memoria.ps1`. Medir también el costo del bloqueo de anuncios encendido y apagado: cada petición pasa por el proceso del navegador.
-2. **Bloqueo cosmético** (ocultar los huecos de anuncios con los selectores CSS de EasyList: `url_cosmetic_resources` del motor + `content.js`).
-3. **Páginas file://**: wry descarta su IPC (su URL no pasa `http::Uri`), así que ahí no hay burbuja de contraseñas, Ctrl+F ni atajos. Opción: atajos por `AcceleratorKeyPressed` del controlador.
+1. **Atajos nativos y límite al IPC de las páginas** (revisión del 2026-11-26). Hoy los atajos y el clic medio llegan como mensajes de `content.js`, y cualquier página puede enviarlos ella misma por `window.ipc.postMessage`. Con `{"t":"key","k":"n"}` en bucle lanza un proceso privado por cada mensaje, y con `open-bg` en bucle abre pestañas sin límite (se salta el bloqueo de popups). Arreglo: atajos por `AcceleratorKeyPressed` del controlador (eso también resuelve el punto de file://) y un límite de pestañas de fondo por segundo.
+2. **Atajos que faltan**: Ctrl+Shift+T (reabrir la pestaña cerrada), Ctrl+Tab y Ctrl+Shift+Tab, Ctrl+1…9.
+3. **Historial**: `history.json` (1,2 MB) se reescribe entero con `to_vec_pretty` en cada revisión de 30 s si hubo visitas. Guardarlo sin formato y con menos frecuencia.
+4. **Importar desde Brave en otro hilo**: hoy congela la ventana mientras dura.
+5. **Detalles**:
+   - Limpiar las carpetas temporales de la ventana privada también al iniciar en modo normal.
+   - No mandar todos los íconos en base64 en cada `render()`.
+   - Validar que las listas del bloqueador tengan líneas con forma de filtro (además del mínimo de 10 KB).
+   - `cargo clippy --fix`.
+6. **Medir a lo largo del día** (opcional; la foto puntual ya está en «Decisión: motor») con Teams, WhatsApp Web y Jira fijadas, usando `tools\medir-memoria.ps1`. Medir también el costo del bloqueo de anuncios encendido y apagado: cada petición pasa por el proceso del navegador.
+7. **Bloqueo cosmético** (ocultar los huecos de anuncios con los selectores CSS de EasyList: `url_cosmetic_resources` del motor + `content.js`).
+8. **Páginas file://**: wry descarta su IPC (su URL no pasa `http::Uri`), así que ahí no hay burbuja de contraseñas, Ctrl+F ni atajos. Opción: atajos por `AcceleratorKeyPressed` del controlador.
 
 ## Descartado
 
