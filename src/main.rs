@@ -109,6 +109,8 @@ struct Tab {
     restore: bool,
     /// Zoom actual de la vista.
     zoom: f64,
+    /// En llamada (cámara/micrófono o WebRTC activos, según content.js): no se suspende.
+    in_call: bool,
 }
 
 impl Tab {
@@ -134,6 +136,7 @@ impl Tab {
             media_t: 0.0,
             restore: false,
             zoom: 1.0,
+            in_call: false,
         }
     }
 }
@@ -1012,6 +1015,9 @@ impl App {
                 self.apply_site_zoom(i); // zoom por sitio (Ctrl+± se recuerda para cada host)
                 let t = &mut self.tabs[i];
                 t.loading = !finished;
+                if !finished {
+                    t.in_call = false; // documento nuevo: la llamada anterior terminó
+                }
                 if finished && t.restore {
                     // Volvió de suspensión: mismo scroll y mismo minuto del video.
                     t.restore = false;
@@ -1183,6 +1189,11 @@ impl App {
                 if let Some(i) = self.tab_idx(tab) {
                     self.tabs[i].scroll_y = v["y"].as_f64().unwrap_or(0.0).max(0.0);
                     self.tabs[i].media_t = v["media"].as_f64().unwrap_or(0.0).max(0.0);
+                }
+            }
+            "in-call" => {
+                if let Some(i) = self.tab_idx(tab) {
+                    self.tabs[i].in_call = v["on"].as_bool() == Some(true);
                 }
             }
             "url-changed" => {
@@ -2095,6 +2106,7 @@ impl App {
             for (i, t) in self.tabs.iter_mut().enumerate() {
                 if i != active
                     && !t.pinned
+                    && !t.in_call // Meet/Teams: suspenderla corta la llamada
                     && t.view.is_some()
                     && !downloading.contains(&t.id)
                     && t.last_active.elapsed() >= after
