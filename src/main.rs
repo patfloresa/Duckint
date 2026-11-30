@@ -156,6 +156,8 @@ struct Paths {
     settings: std::path::PathBuf,
     nosave: std::path::PathBuf,
     zoom: std::path::PathBuf,
+    /// Última carpeta donde se guardó una descarga.
+    dl_dir: std::path::PathBuf,
     /// Carpeta local de esta ventana (perfil de WebView2, instancia); en la privada, la temporal.
     local: std::path::PathBuf,
     /// Carpeta local del perfil normal (listas de bloqueo compartidas con la ventana privada).
@@ -277,6 +279,7 @@ fn main() {
         settings: roaming.join("settings.json"),
         nosave: roaming.join("nosave.json"),
         zoom: browsing.join("zoom.json"),
+        dl_dir: roaming.join("download-dir.json"),
         local: local.clone(),
         local_main: local_main.clone(),
     };
@@ -372,7 +375,11 @@ fn main() {
         dl_hook: downloads::Hook {
             ops: Rc::new(RefCell::new(HashMap::new())),
             counter: Rc::new(Cell::new(first_dl)),
-            dir: dirs::download_dir().unwrap_or_else(|| local.join("Descargas")),
+            dir: Rc::new(RefCell::new(
+                Some(store::load::<String>(&paths.dl_dir)).filter(|d| std::path::Path::new(d).is_dir()).map(Into::into)
+                    .unwrap_or_else(|| dirs::download_dir().unwrap_or_else(|| local.join("Descargas"))),
+            )),
+            asking: Rc::new(RefCell::new(HashMap::new())),
         },
         dl_ui_at: Instant::now(),
         settings,
@@ -638,7 +645,7 @@ impl App {
         json!({
             "mode": "downloads",
             "downloads": self.downloads.iter().take(100).collect::<Vec<_>>(),
-            "dlDir": self.dl_hook.dir.display().to_string(),
+            "dlDir": self.dl_hook.dir.borrow().display().to_string(),
         })
     }
 
@@ -1096,6 +1103,17 @@ impl App {
 
     fn on_download(&mut self, tab: u64, e: DlEvent) {
         match e {
+            DlEvent::Ask { id } => {
+                // "Guardar como" en la última carpeta usada; cancelar el diálogo cancela la descarga.
+                use tao::platform::windows::WindowExtWindows;
+                let owner = windows::Win32::Foundation::HWND(self.window.hwnd() as _);
+                let dir = downloads::resolve(&self.dl_hook, id, owner, self.proxy.clone(), tab, |tab, e| UserEvent::Dl(tab, e));
+                if let Some(dir) = dir {
+                    if !self.private {
+                        store::save(&self.paths.dl_dir, &dir.display().to_string());
+                    }
+                }
+            }
             DlEvent::Started { id, url, path, total } => {
                 let name = std::path::Path::new(&path)
                     .file_name()
@@ -1678,7 +1696,7 @@ impl App {
                     } else if std::path::Path::new(&d.path).exists() {
                         downloads::show_in_folder(&d.path);
                     } else {
-                        downloads::open_file(&self.dl_hook.dir.display().to_string());
+                        downloads::open_file(&self.dl_hook.dir.borrow().display().to_string());
                     }
                 }
             }
@@ -1693,7 +1711,7 @@ impl App {
                 self.save_downloads();
                 self.render();
             }
-            "dl-dir" => downloads::open_file(&self.dl_hook.dir.display().to_string()),
+            "dl-dir" => downloads::open_file(&self.dl_hook.dir.borrow().display().to_string()),
 
             // --- ventana sin marco ---
             "win-drag" => {
@@ -1906,8 +1924,8 @@ impl App {
     }
 
     fn import_password_csv(&mut self, master: &str) -> Result<String, String> {
-        let path = import::find_password_csv(&self.dl_hook.dir).ok_or_else(|| {
-            format!("No hay un CSV de contraseñas en {}. Expórtalo desde brave://password-manager/settings", self.dl_hook.dir.display())
+        let path = import::find_password_csv(&self.dl_hook.dir.borrow()).ok_or_else(|| {
+            format!("No hay un CSV de contraseñas en {}. Expórtalo desde brave://password-manager/settings", self.dl_hook.dir.borrow().display())
         })?;
         self.ensure_vault(master)?;
         let logins = import::read_password_csv(&path)?;
@@ -2047,7 +2065,7 @@ impl App {
             "vault": self.vault_state(),
             "creds": self.creds_for(&origin),
             "downloads": self.downloads.iter().take(100).collect::<Vec<_>>(),
-            "dlDir": self.dl_hook.dir.display().to_string(),
+            "dlDir": self.dl_hook.dir.borrow().display().to_string(),
             "settings": self.settings,
             "maximized": self.maximized,
             "engines": engines,
