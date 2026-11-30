@@ -56,8 +56,14 @@
   #winctl #wclose:hover { background: #e5484d; color: #fff; }
   #priv { flex: none; align-self: center; margin: 0 8px; padding: 3px 10px; border-radius: 12px; font-size: 12px; font-weight: 600;
     background: #4c1d95; color: #ede9fe; }
-  #priv[hidden], #zoom[hidden] { display: none; }
-  #nav > #zoom { font-size: 12px; padding: 0 8px; border: 1px solid var(--border); border-radius: 12px; height: 24px; }
+  #priv[hidden] { display: none; }
+  /* zoom al final de la barra de direcciones: siempre visible, − / % / + */
+  #addrbox { flex: 1; min-width: 0; position: relative; display: flex; }
+  #zoom { position: absolute; right: 4px; top: 3px; bottom: 3px; display: flex; align-items: center; gap: 1px; color: var(--muted); }
+  #zoom button { height: 24px; padding: 0; border-radius: 12px; font-size: 12px; }
+  #zoom #zout, #zoom #zin { width: 24px; font-size: 15px; }
+  #zoom #zpct { min-width: 44px; padding: 0 4px; font-variant-numeric: tabular-nums; }
+  #zoom.changed #zpct { color: var(--accent); font-weight: 600; }
   .grip { position: fixed; top: 0; height: 4px; z-index: 10; }
   #grip-n { left: 8px; right: 8px; cursor: ns-resize; }
   #grip-nw { left: 0; width: 8px; cursor: nwse-resize; }
@@ -65,7 +71,7 @@
 
   #nav { height: 40px; display: flex; align-items: center; gap: 4px; padding: 0 8px; background: var(--tab-active); }
   #nav > button { height: 30px; min-width: 30px; font-size: 16px; padding: 0 6px; position: relative; }
-  #addr { flex: 1; height: 30px; border-radius: 15px; padding: 0 14px; }
+  #addr { flex: 1; min-width: 0; height: 30px; border-radius: 15px; padding: 0 104px 0 14px; }
   #key.has { color: var(--accent); font-weight: 600; }
   #star.on { color: var(--star); }
   #dl .badge { position: absolute; top: 1px; right: 0; min-width: 15px; height: 15px; padding: 0 3px; border-radius: 8px;
@@ -151,8 +157,14 @@
   <button id="back" title="Atrás (Alt+←)">&#8592;</button>
   <button id="fwd" title="Adelante (Alt+→)">&#8594;</button>
   <button id="reload" title="Recargar (F5)">&#8635;</button>
-  <input id="addr" spellcheck="false" autocomplete="off" placeholder="Busca o escribe una dirección">
-  <button id="zoom" title="Restablecer el zoom (Ctrl+0)" hidden></button>
+  <div id="addrbox">
+    <input id="addr" spellcheck="false" autocomplete="off" placeholder="Busca o escribe una dirección">
+    <div id="zoom">
+      <button id="zout" title="Alejar (Ctrl + −)">&#8722;</button>
+      <button id="zpct" title="Zoom. Clic: volver a 100 % (Ctrl+0)">100 %</button>
+      <button id="zin" title="Acercar (Ctrl + +)">+</button>
+    </div>
+  </div>
   <button id="key" title="Contraseñas">&#128273;</button>
   <button id="dl" title="Descargas (Ctrl+J)">&#10515;<span class="badge" id="dlcount"></span></button>
   <button id="star" title="Agregar a marcadores">&#9734;</button>
@@ -301,8 +313,8 @@
 
     $('priv').hidden = !S.private;
     const zoom = Math.round((S.zoom || 1) * 100);
-    $('zoom').hidden = zoom === 100;
-    $('zoom').textContent = zoom + ' %';
+    $('zoom').classList.toggle('changed', zoom !== 100);
+    $('zpct').textContent = zoom + ' %';
     if (!editingAddr) $('addr').value = S.url;
     $('star').classList.toggle('on', !!S.bookmarked);
     $('star').innerHTML = S.bookmarked ? '&#9733;' : '&#9734;';
@@ -629,7 +641,9 @@
   $('fwd').onclick = () => send({ t: 'forward' });
   $('reload').onclick = () => send({ t: 'reload' });
   $('key').onclick = () => send({ t: 'key-click' });
-  $('zoom').onclick = () => send({ t: 'zoom-reset' });
+  $('zpct').onclick = () => send({ t: 'zoom-reset' });
+  $('zout').onclick = () => send({ t: 'zoom-step', d: -1 });
+  $('zin').onclick = () => send({ t: 'zoom-step', d: 1 });
   // Como ⋮: sin toolbar-click, para que el segundo clic cierre la burbuja en vez de reabrirla.
   $('dl').addEventListener('mousedown', (e) => e.stopPropagation());
   $('dl').onclick = () => send({ t: 'open-panel', name: 'downloads' });
