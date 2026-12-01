@@ -6,6 +6,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod adblock;
+mod privacy;
 mod defaults;
 mod downloads;
 mod favicons;
@@ -72,6 +73,8 @@ enum UserEvent {
     AdblockLists(Result<(), String>),
     /// Motor de bloqueo armado en otro hilo (serializado).
     AdblockEngine(Result<Vec<u8>, String>),
+    /// Navegación cancelada porque la URL traía parámetros de rastreo: se carga limpia.
+    CleanNav { tab: u64, url: String },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -204,6 +207,8 @@ struct App {
     /// Motor de bloqueo de anuncios (None mientras se arma o si está apagado).
     adblock: adblock::Shared,
     adblock_hooked: HashSet<u64>,
+    /// Anti-rastreo (prevención estricta, GPC y limpieza de URLs); lo leen los handlers de cada pestaña.
+    antitrack: privacy::Flag,
     /// Último relleno (pestaña, origen, usuario): en logins de dos pasos la contraseña se completa sola.
     last_fill: Option<(u64, String, String)>,
     /// Último campo de login informado por cada pestaña.
@@ -362,6 +367,7 @@ fn main() {
         opts,
         adblock: Rc::new(RefCell::new(None)),
         adblock_hooked: HashSet::new(),
+        antitrack: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(settings.antitrack)),
         last_fill: None,
         fields: HashMap::new(),
         bookmarks: store::load(&paths.bookmarks),
@@ -706,8 +712,15 @@ impl App {
     fn build_view(&mut self, id: u64, url: &str) -> Option<WebView> {
         let bounds = self.content_rect();
         let bg = self.bg_color();
-        let (p1, p2, p3, p4) = (self.proxy.clone(), self.proxy.clone(), self.proxy.clone(), self.proxy.clone());
-        let view = web_builder(&mut self.ctx, &self.opts)
+        let (p1, p2, p3, p4, p5) =
+            (self.proxy.clone(), self.proxy.clone(), self.proxy.clone(), self.proxy.clone(), self.proxy.clone());
+        let at = self.antitrack.clone();
+        let antitrack = self.settings.antitrack;
+        let mut b = web_builder(&mut self.ctx, &self.opts);
+        if antitrack {
+            b = b.with_initialization_script(privacy::GPC_JS);
+        }
+        let view = b
             .with_url(url)
             .with_bounds(bounds)
             .with_visible(false)
@@ -716,6 +729,18 @@ impl App {
             .with_theme(wry_theme(&self.settings.theme))
             .with_background_color(bg)
             .with_initialization_script(CONTENT_JS)
+            .with_navigation_handler(move |url| {
+                if !at.load(std::sync::atomic::Ordering::Relaxed) {
+                    return true;
+                }
+                match privacy::clean_url(&url) {
+                    Some(clean) => {
+                        let _ = p5.send_event(UserEvent::CleanNav { tab: id, url: clean });
+                        false
+                    }
+                    None => true,
+                }
+            })
             // Sin with_ipc_handler: wry define `window.ipc` como propiedad no configurable y rompe
             // páginas que declaran su propio `ipc` global (Google Sheets: "Problema al cargar").
             // Los mensajes llegan por chrome.webview.postMessage (ver hook_messages).
@@ -744,6 +769,8 @@ impl App {
         guard::lock_settings(&view.webview());
         hook_zoom(&view, self.proxy.clone(), id);
         hook_fullscreen(&view.webview(), self.proxy.clone(), id);
+        privacy::hook_gpc(&view.webview(), self.antitrack.clone());
+        privacy::set_level(&view.webview(), antitrack);
         if self.settings.adblock {
             adblock::hook(&view.webview(), self.adblock.clone()); // vista nueva: siempre sin filtro previo
             self.adblock_hooked.insert(id);
@@ -1054,6 +1081,11 @@ impl App {
             }
             // Pedido por la página (target=_blank / window.open): solo http(s). Con load_url el host
             // se saltaría el bloqueo de Chromium a file:, y una página podría abrir archivos locales.
+            UserEvent::CleanNav { tab, url } => {
+                if let Some(v) = self.tab_idx(tab).and_then(|i| self.tabs[i].view.as_ref()) {
+                    let _ = v.load_url(&url);
+                }
+            }
             UserEvent::OpenTab(url) => {
                 if guard::web_url(&url) {
                     self.new_tab(&url);
@@ -1737,6 +1769,12 @@ impl App {
                     .and_then(Settings::sanitized);
                 let r = r.map(|s| {
                     let (was, now) = (self.settings.adblock, s.adblock);
+                    if s.antitrack != self.settings.antitrack {
+                        self.antitrack.store(s.antitrack, std::sync::atomic::Ordering::Relaxed);
+                        for v in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
+                            privacy::set_level(&v.webview(), s.antitrack);
+                        }
+                    }
                     self.settings = s;
                     store::save(&self.paths.settings, &self.settings);
                     self.apply_theme();
