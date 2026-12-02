@@ -233,6 +233,12 @@
   // Clic en la página: cierra las sugerencias de la barra de direcciones.
   document.addEventListener('mousedown', () => post({ t: 'page-click' }), true);
 
+  // El DOM ya está armado: una pestaña que se recargaba puede mostrarse sin verse vacía.
+  if (window.top === window) {
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => post({ t: 'painted' }), { once: true });
+    else post({ t: 'painted' });
+  }
+
   // Campo de usuario de un login en dos pasos (Google, Microsoft…): primero solo el correo.
   const userOnlyField = () => [...document.querySelectorAll('input')].find((i) => visible(i) && isUserInput(i) &&
     (/\busername\b/i.test(i.autocomplete) || /^(identifier|username|loginfmt|login|user|userid)$/i.test(i.name || i.id)));

@@ -25,10 +25,14 @@
     border-radius: 8px; padding: 6px 10px; outline: none; user-select: text; }
   input:focus, select:focus { border-color: var(--accent); }
 
-  #tabs { height: 34px; display: flex; align-items: flex-end; gap: 2px; padding: 0 6px; background: var(--bar); overflow-x: auto; scrollbar-width: none; }
-  .tab { flex: 0 1 200px; min-width: 70px; height: 29px; display: flex; align-items: center; gap: 6px; padding: 0 6px 0 10px;
-    background: var(--tab); border-radius: 8px 8px 0 0; cursor: default; }
+  /* pestañas flotantes: redondeadas en las cuatro esquinas y separadas del borde, no pegadas a la barra */
+  #tabs { height: 34px; display: flex; align-items: center; gap: 4px; padding: 0 6px; background: var(--bar); overflow-x: auto; scrollbar-width: none; }
+  .tab { flex: 0 1 200px; min-width: 70px; height: 26px; display: flex; align-items: center; gap: 6px; padding: 0 6px 0 10px;
+    background: var(--tab); border-radius: 8px; cursor: default; }
   .tab.active { background: var(--tab-active); }
+  /* pestaña nueva: crece de ancho desde cero (las demás se acomodan de a poco), sin saltos */
+  .tab.enter { animation: tabin .2s ease-out both; }
+  @keyframes tabin { from { flex-basis: 0; min-width: 0; padding-left: 0; padding-right: 0; opacity: 0; } }
   .tab.pinned { flex: 0 0 auto; min-width: 0; }
   .tab.dragging, .tab.settling { position: relative; z-index: 2; box-shadow: 0 2px 10px rgba(0,0,0,.28); pointer-events: none; }
   .tab.shifting { transition: transform .15s ease; }
@@ -42,7 +46,7 @@
   .tab .x { width: 20px; height: 20px; line-height: 18px; font-size: 14px; padding: 0; }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); flex: none; animation: pulse 1s infinite alternate; }
   @keyframes pulse { from { opacity: .3 } to { opacity: 1 } }
-  #newtab { height: 26px; width: 28px; font-size: 18px; margin-bottom: 2px; flex: none; }
+  #newtab { height: 26px; width: 28px; font-size: 18px; flex: none; }
   /* barra de título propia: las pestañas arrastran la ventana */
   #top { height: 34px; display: flex; background: var(--bar); }
   #top #tabs { flex: 1; min-width: 0; }
@@ -64,6 +68,11 @@
   #zoom #zout, #zoom #zin { width: 24px; font-size: 15px; }
   #zoom #zpct { min-width: 44px; padding: 0 4px; font-variant-numeric: tabular-nums; }
   #zoom.changed #zpct { color: var(--accent); font-weight: 600; }
+  /* cargando: franja fina que recorre el borde inferior de la barra de direcciones */
+  #loadbar { position: absolute; left: 6px; right: 6px; bottom: 1px; height: 2px; overflow: hidden; border-radius: 2px; pointer-events: none; opacity: 0; transition: opacity .2s; }
+  #loadbar.on { opacity: 1; }
+  #loadbar::before { content: ""; position: absolute; top: 0; bottom: 0; width: 35%; background: var(--accent); border-radius: 2px; animation: loadslide 1.1s ease-in-out infinite; }
+  @keyframes loadslide { from { left: -35% } to { left: 100% } }
   .grip { position: fixed; top: 0; height: 4px; z-index: 10; }
   #grip-n { left: 8px; right: 8px; cursor: ns-resize; }
   #grip-nw { left: 0; width: 8px; cursor: nwse-resize; }
@@ -164,6 +173,7 @@
       <button id="zpct" title="Zoom. Clic: volver a 100 % (Ctrl+0)">100 %</button>
       <button id="zin" title="Acercar (Ctrl + +)">+</button>
     </div>
+    <div id="loadbar"></div>
   </div>
   <button id="key" title="Contraseñas">&#128273;</button>
   <button id="dl" title="Descargas (Ctrl+J)">&#10515;<span class="badge" id="dlcount"></span></button>
@@ -291,12 +301,22 @@
     }, 140);
   });
 
+  let lastActiveId = null, lastTabCount = 0, seenTabs = null;
+  const born = new Map(); // id de pestaña nueva -> cuándo apareció
+  // Milisegundos desde que apareció la pestaña si su animación de entrada sigue en curso; si no, -1.
+  const entering = (id) => { const b = born.get(id); if (b === undefined) return -1; const d = performance.now() - b; return d < 200 ? d : -1; };
   function render() {
     if ((drag && drag.active) || settling) { pendingRender = true; return; } // no rehacer la barra en pleno arrastre
+    const now = performance.now();
+    if (seenTabs) for (const t of S.tabs) if (!seenTabs.has(t.id) && !born.has(t.id)) born.set(t.id, now);
+    for (const [id, b] of born) if (now - b > 1000) born.delete(id);
     applyAccent();
     $('tabs').replaceChildren(...S.tabs.map((t) => el('div', {
       id: 'tab-' + t.id,
-      class: 'tab' + (t.active ? ' active' : '') + (t.pinned ? ' pinned' : '') + (t.suspended ? ' suspended' : ''),
+      class: 'tab' + (t.active ? ' active' : '') + (t.pinned ? ' pinned' : '') + (t.suspended ? ' suspended' : '')
+        + (entering(t.id) >= 0 ? ' enter' : ''),
+      // La franja se rehace seguido: con un retraso negativo la animación sigue donde iba en vez de reiniciarse.
+      style: entering(t.id) >= 0 ? 'animation-delay:-' + Math.round(entering(t.id)) + 'ms' : '',
       title: (t.title || t.url) + (t.suspended ? '\n(suspendida: libera RAM, se recarga al abrirla)' : '') + '\nClic derecho: ' + (t.pinned ? 'soltar' : 'fijar (nunca se suspende)'),
       on: {
         mousedown: (e) => { if (e.button === 1) { e.preventDefault(); send({ t: 'close-tab', id: t.id }); } else if (e.button === 0 && !e.target.closest('.x')) { send({ t: 'select-tab', id: t.id }); startTabDrag(e, t.id); } },
@@ -306,8 +326,19 @@
     t.loading ? el('span', { class: 'dot' }) : (t.pinned && !t.icon ? el('span', { textContent: '📌' }) : (!t.url || t.url === 'about:blank' ? null : favEl(t.icon, t.url))),
     t.pinned ? null : el('span', { class: 't', textContent: t.title || (!t.url || t.url === 'about:blank' ? 'Nueva pestaña' : t.url) }),
     el('button', { class: 'x', textContent: '×', title: 'Cerrar (Ctrl+W)', on: { mousedown: (e) => { e.stopPropagation(); send({ t: 'close-tab', id: t.id }); } } }))),
-    el('button', { id: 'newtab', textContent: '+', title: 'Nueva pestaña (Ctrl+T)', on: { click: () => send({ t: 'new-tab' }) } }),
+    // mousedown (como las pestañas): la franja se rehace seguido y un click podía perderse entre bajar y soltar.
+    el('button', { id: 'newtab', textContent: '+', title: 'Nueva pestaña (Ctrl+T)', on: { mousedown: (e) => { if (e.button === 0) send({ t: 'new-tab' }); } } }),
     el('div', { class: 'drag' }));
+    seenTabs = new Set(S.tabs.map((t) => t.id)); // las que no estaban entran con animación
+    // Pestaña activa siempre a la vista: con la franja llena, una nueva quedaba fuera (al final).
+    const act = S.tabs.find((t) => t.active);
+    if (act && (act.id !== lastActiveId || S.tabs.length !== lastTabCount)) {
+      const node = $('tab-' + act.id);
+      if (node) node.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+    lastActiveId = act ? act.id : null;
+    lastTabCount = S.tabs.length;
+    $('loadbar').classList.toggle('on', !!(act && act.loading && S.url));
     $('wmax').innerHTML = S.maximized ? '&#xE923;' : '&#xE922;';
     $('wmax').title = S.maximized ? 'Restaurar' : 'Maximizar';
 
@@ -328,6 +359,18 @@
     $('dlcount').textContent = active;
 
     // Barra: carpetas primero (📁 ▾, abren una burbuja con su contenido), luego los marcadores sueltos.
+    // Solo se rehace si cambiaron: rehacerla entre el mousedown y el mouseup de un clic (p. ej. al
+    // perder el foco la barra de direcciones) cambia el botón bajo el mouse y el clic se perdía.
+    const bmKey = JSON.stringify([S.folders, S.bookmarks]);
+    if (bmKey !== lastBmKey) { lastBmKey = bmKey; renderBookmarkBar(); }
+
+    if (panelName === 'downloads') fillDownloads();
+    if (panelName === 'bookmarks') fillBookmarks();
+    if (panelName === 'passwords') fillNeverSave();
+  }
+
+  let lastBmKey = null;
+  function renderBookmarkBar() {
     const xOf = (e) => e.currentTarget.getBoundingClientRect().left;
     const folders = S.folders || [];
     const loose = S.bookmarks.filter((b) => !b.folder || !folders.includes(b.folder));
@@ -354,10 +397,6 @@
     const addFolder = el('button', { class: 'addfold', title: 'Nueva carpeta de marcadores', textContent: '＋ Carpeta',
       on: { click: (e) => send({ t: 'folder-ask', x: xOf(e) }) } });
     $('bmbar').replaceChildren(...folderBtns, ...sep, ...bmBtns, ...empty, addFolder);
-
-    if (panelName === 'downloads') fillDownloads();
-    if (panelName === 'bookmarks') fillBookmarks();
-    if (panelName === 'passwords') fillNeverSave();
   }
 
   function fillNeverSave() {

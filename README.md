@@ -34,6 +34,15 @@ Atajos: `Ctrl+T`, `Ctrl+W`, `Ctrl+L`, `Ctrl+F`, `Ctrl+H` (historial), `Ctrl+J` (
 
 Desde `⋮ → Configuración`: buscador, tema, color de acento, minutos de suspensión y de bloqueo, bloqueo de anuncios y registro como navegador (`settings.json`). Pendientes y próximos pasos en `PLAN.md`.
 
+## Diagnóstico (trace)
+
+Para investigar lentitud o fallos: crea el archivo vacío `%LOCALAPPDATA%\Navegador\trace.on` y reinicia Duckint
+(o lánzalo con la variable `DUCKINT_TRACE=<ruta del archivo>`). Queda registrando en `%LOCALAPPDATA%\Navegador\trace.txt`,
+con fecha y hora: arranque, pestañas activadas/suspendidas y sus tiempos, clics en marcadores, cargas de página,
+navegaciones fallidas (con el motivo), procesos de WebView2 caídos, descargas, recursos bloqueados, trabas del hilo de
+la interfaz y cada ~5 min un resumen de pestañas y RAM libre. De los mensajes de la barra y las páginas solo se anota
+el tipo, nunca el contenido. Pasados 20 MB, el anterior queda como `trace-viejo.txt`. Para apagarlo, borra `trace.on`.
+
 ## Límites conocidos
 
 - Si olvidas la contraseña maestra, la bóveda no se recupera (borra `vault.bin` para empezar de nuevo).

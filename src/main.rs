@@ -1,4 +1,4 @@
-﻿// Navegador liviano sobre WebView2.
+// Navegador liviano sobre WebView2.
 // - Un solo motor (perfil compartido) para todas las pestañas.
 // - Pestañas inactivas: ocultas + memoria "baja"; tras N minutos se destruye su vista (libera el renderer).
 // - Bóveda de contraseñas propia (vault.rs) con burbuja de login, historial (history.rs),
@@ -38,6 +38,8 @@ use wry::{
 use zeroize::Zeroizing;
 
 const TOOLBAR_H: f64 = 102.0;
+/// Espera máxima con la página anterior a la vista mientras se recarga una pestaña.
+const REVEAL_TIMEOUT: Duration = Duration::from_millis(2500);
 const POPUP_Y: f64 = 74.0;
 const POPUP_W: f64 = 360.0;
 /// Distancia entre la burbuja de contraseñas y el campo de login (queda a su izquierda).
@@ -75,6 +77,67 @@ enum UserEvent {
     AdblockEngine(Result<Vec<u8>, String>),
     /// Navegación cancelada porque la URL traía parámetros de rastreo: se carga limpia.
     CleanNav { tab: u64, url: String },
+    /// Empezó una navegación de la página principal: se muestra "cargando" antes de que responda el servidor.
+    NavStart { tab: u64 },
+    /// Crear la vista de reserva para la próxima pestaña nueva.
+    MakeSpare,
+    /// Plazo máximo para mostrar una pestaña que se está recargando.
+    Reveal(u64),
+    /// Latido del trace: si llega atrasado, el hilo de la interfaz estuvo trabado.
+    Ping(Instant),
+}
+
+pub mod trace {
+    use std::io::Write;
+    use std::sync::atomic::AtomicU64;
+    pub static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    /// Peticiones revisadas por el bloqueador y cuántas bloqueó (para la foto de estado).
+    pub static CHECKED: AtomicU64 = AtomicU64::new(0);
+    pub static TICKS: AtomicU64 = AtomicU64::new(0);
+    pub static BLOCKED: AtomicU64 = AtomicU64::new(0);
+    /// Se activa con la variable DUCKINT_TRACE (ruta del archivo) o creando `trace.on` en la
+    /// carpeta local (%LOCALAPPDATA%\Navegador): así queda activo también desde el acceso directo.
+    static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    const MAX_BYTES: u64 = 20 * 1024 * 1024;
+
+    fn open() -> Option<std::sync::Mutex<std::fs::File>> {
+        let local = std::env::var_os("NAVEGADOR_HOME")
+            .map(|h| std::path::PathBuf::from(h).join("local"))
+            .or_else(|| dirs::data_local_dir().map(|d| d.join("Navegador")))?;
+        let path = match std::env::var_os("DUCKINT_TRACE") {
+            Some(p) => std::path::PathBuf::from(p),
+            None if local.join("trace.on").exists() => local.join("trace.txt"),
+            None => return None,
+        };
+        // Un archivo por uso diario: al pasar de 20 MB el anterior queda como trace-viejo.txt.
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_BYTES) {
+            let _ = std::fs::rename(&path, path.with_file_name("trace-viejo.txt"));
+        }
+        let f = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok()?;
+        Some(std::sync::Mutex::new(f))
+    }
+
+    pub fn enabled() -> bool {
+        FILE.get_or_init(open).is_some()
+    }
+
+    pub fn log(msg: &str) {
+        let Some(m) = FILE.get_or_init(open) else { return };
+        let t = T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
+        let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        if let Ok(mut f) = m.lock() {
+            let _ = writeln!(
+                f,
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} [{t:9.3}s] {msg}",
+                now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds
+            );
+        }
+    }
+
+    /// Solo el tipo de un mensaje JSON ("t"): nunca su contenido (puede traer contraseñas).
+    pub fn kind_of(body: &str) -> &str {
+        body.split("\"t\":\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or("?")
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -144,6 +207,14 @@ impl Tab {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Reveal {
+    /// Pestaña activa cuya vista se está recargando (todavía oculta).
+    tab: u64,
+    /// Pestaña cuya página sigue a la vista mientras tanto.
+    old: Option<u64>,
+}
+
 struct Pending {
     tab: u64,
     origin: String,
@@ -207,6 +278,10 @@ struct App {
     /// Motor de bloqueo de anuncios (None mientras se arma o si está apagado).
     adblock: adblock::Shared,
     adblock_hooked: HashSet<u64>,
+    /// Vista en blanco creada de antemano para que la próxima pestaña nueva aparezca al instante.
+    spare: Option<(u64, WebView)>,
+    /// Pestaña recargándose oculta mientras se sostiene la página anterior en pantalla.
+    reveal: Option<Reveal>,
     /// Anti-rastreo (prevención estricta, GPC y limpieza de URLs); lo leen los handlers de cada pestaña.
     antitrack: privacy::Flag,
     /// Último relleno (pestaña, origen, usuario): en logins de dos pasos la contraseña se completa sola.
@@ -238,6 +313,7 @@ struct App {
 }
 
 fn main() {
+    trace::log("proceso iniciado");
     let args: Vec<String> = std::env::args().skip(1).collect();
     let private = args.iter().any(|a| a == "--private");
     let open_urls: Vec<String> = args.iter().filter_map(|a| defaults::arg_to_url(a)).collect();
@@ -340,6 +416,7 @@ fn main() {
         })
         .build_as_child(&window)
         .expect("no se pudo crear la burbuja");
+    trace::log("barra y burbuja creadas (WebView2 entorno listo)");
 
     let mut dl_list: Vec<Download> = store::load(&paths.downloads);
     for d in dl_list.iter_mut().filter(|d| d.state == "progress" || d.state == "paused") {
@@ -367,6 +444,8 @@ fn main() {
         opts,
         adblock: Rc::new(RefCell::new(None)),
         adblock_hooked: HashSet::new(),
+        spare: None,
+        reveal: None,
         antitrack: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(settings.antitrack)),
         last_fill: None,
         fields: HashMap::new(),
@@ -435,10 +514,42 @@ fn main() {
     let first = first.min(app.tabs.len() - 1);
     app.active = first;
     app.activate(first);
+    app.schedule_spare(Duration::from_secs(3)); // tras el arranque, sin frenar la primera página
 
+    trace::log(&format!(
+        "arranque: primera vista creada. {} pestañas en sesión; bloqueador={} anti-rastreo={} gpu={} suspender a los {} min; RAM libre {} MB",
+        app.tabs.len(),
+        app.settings.adblock,
+        app.settings.antitrack,
+        app.settings.gpu,
+        app.settings.suspend_minutes,
+        available_memory_mb().unwrap_or(0)
+    ));
+    if trace::enabled() {
+        let p = app.proxy.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(20));
+            if p.send_event(UserEvent::Ping(Instant::now())).is_err() { break }
+        });
+    }
     event_loop.run(move |event, _, control_flow| {
         let mut exit = false;
+        let ev_t = Instant::now();
+        let ev_name = match &event {
+            Event::UserEvent(UserEvent::Ui(b)) => format!("Ui {}", trace::kind_of(b)),
+            Event::UserEvent(UserEvent::Content { .. }) => "Content".into(),
+            Event::UserEvent(UserEvent::PageLoad { .. }) => "PageLoad".into(),
+            Event::UserEvent(_) => "otro user".into(),
+            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => "housekeeping".into(),
+            _ => "ventana".into(),
+        };
         match event {
+            Event::UserEvent(UserEvent::Ping(sent)) => {
+                let lag = sent.elapsed();
+                if lag > Duration::from_millis(60) {
+                    trace::log(&format!("HILO UI TRABADO: ping atrasado {} ms", lag.as_millis()));
+                }
+            }
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => app.housekeeping(),
             Event::WindowEvent { event: WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }, .. } => {
                 app.layout()
@@ -459,6 +570,10 @@ fn main() {
             // La carpeta temporal de la ventana privada se borra en el próximo arranque de una
             // ventana privada (ahora los procesos de WebView2 todavía la tienen abierta).
             exit = true;
+        }
+        let took = ev_t.elapsed();
+        if took > Duration::from_millis(30) {
+            trace::log(&format!("evento lento {} ms: {}", took.as_millis(), ev_name));
         }
         *control_flow = if exit { ControlFlow::Exit } else { ControlFlow::WaitUntil(app.next_tick) };
     });
@@ -491,12 +606,23 @@ impl App {
             .unwrap_or_else(|| tab.url.clone())
     }
 
-    fn content_rect(&self) -> Rect {
+    /// Zona de la página (x, y, ancho, alto en unidades lógicas).
+    fn content_box(&self) -> (f64, f64, f64, f64) {
         let (w, h) = logical_size(&self.window);
         if self.fullscreen.is_some() {
-            return rect(0.0, 0.0, w, h);
+            return (0.0, 0.0, w, h);
         }
-        rect(0.0, TOOLBAR_H, w, h - TOOLBAR_H)
+        (0.0, TOOLBAR_H, w, (h - TOOLBAR_H).max(0.0))
+    }
+
+    fn content_rect(&self) -> Rect {
+        let (x, y, w, h) = self.content_box();
+        rect(x, y, w, h)
+    }
+
+    /// Ubica la vista de una pestaña en la zona de la página.
+    fn place_page(&self, v: &WebView) {
+        let _ = v.set_bounds(self.content_rect());
     }
 
     /// Pantalla completa pedida por la página (YouTube, reproductores…): ventana a todo el monitor,
@@ -550,8 +676,14 @@ impl App {
         }
         let _ = self.toolbar.set_bounds(rect(0.0, 0.0, w, if self.panel { h } else { TOOLBAR_H }));
         if let Some(v) = self.active_view() {
-            let _ = v.set_bounds(self.content_rect());
-            let _ = v.set_visible(!self.panel);
+            self.place_page(v);
+            if self.reveal.is_none() {
+                let _ = v.set_visible(!self.panel);
+            }
+        }
+        // La página que se sostiene mientras carga otra también sigue el tamaño de la ventana.
+        if let Some(v) = self.reveal.and_then(|r| r.old).and_then(|o| self.tab_idx(o)).and_then(|i| self.tabs[i].view.as_ref()) {
+            self.place_page(v);
         }
         // La de sugerencias y la de editar marcador siguen ancladas a su elemento; el resto, a la derecha.
         if matches!(self.popup.kind, Some(k) if k != PopKind::Suggest && k != PopKind::Bar) && !self.popup.center {
@@ -716,6 +848,7 @@ impl App {
             (self.proxy.clone(), self.proxy.clone(), self.proxy.clone(), self.proxy.clone(), self.proxy.clone());
         let at = self.antitrack.clone();
         let antitrack = self.settings.antitrack;
+        let bv_t = Instant::now();
         let mut b = web_builder(&mut self.ctx, &self.opts);
         if antitrack {
             b = b.with_initialization_script(privacy::GPC_JS);
@@ -730,6 +863,10 @@ impl App {
             .with_background_color(bg)
             .with_initialization_script(CONTENT_JS)
             .with_navigation_handler(move |url| {
+                trace::log(&format!("navegación pedida (NavigationStarting) id={id} {url}"));
+                if url != NEW_TAB {
+                    let _ = p5.send_event(UserEvent::NavStart { tab: id });
+                }
                 if !at.load(std::sync::atomic::Ordering::Relaxed) {
                     return true;
                 }
@@ -769,12 +906,14 @@ impl App {
         guard::lock_settings(&view.webview());
         hook_zoom(&view, self.proxy.clone(), id);
         hook_fullscreen(&view.webview(), self.proxy.clone(), id);
+        hook_process_failed(&view.webview(), id);
         privacy::hook_gpc(&view.webview(), self.antitrack.clone());
         privacy::set_level(&view.webview(), antitrack);
         if self.settings.adblock {
             adblock::hook(&view.webview(), self.adblock.clone()); // vista nueva: siempre sin filtro previo
             self.adblock_hooked.insert(id);
         }
+        trace::log(&format!("build_view {} ms ({url})", bv_t.elapsed().as_millis()));
         Some(view)
     }
 
@@ -922,6 +1061,7 @@ impl App {
         if idx >= self.tabs.len() {
             return;
         }
+        trace::log(&format!("ACTIVAR pestaña id={} suspendida={} {}", self.tabs[idx].id, self.tabs[idx].view.is_none(), self.tabs[idx].url));
         // La vista anterior se oculta DESPUÉS de mostrar la nueva: si no, por un instante
         // se ve el fondo de la ventana (destello).
         let prev = (idx != self.active).then_some(self.active);
@@ -931,31 +1071,61 @@ impl App {
                 self.hide_popup();
             }
         }
+        let new_id = self.tabs[idx].id;
+        let prev_id = prev.and_then(|p| self.tabs.get(p)).map(|t| t.id);
+        // Lo que está en pantalla ahora: la página que se sostenía mientras cargaba otra, o la activa anterior.
+        let pending = self.reveal.take();
+        let on_screen = pending.and_then(|r| r.old).or(prev_id).filter(|&id| id != new_id);
         self.active = idx;
-        if self.tabs[idx].view.is_none() {
-            let (id, url) = (self.tabs[idx].id, self.tabs[idx].url.clone());
-            let view = self.build_view(id, &url);
+        let rebuilt = self.tabs[idx].view.is_none();
+        if rebuilt {
+            let url = self.tabs[idx].url.clone();
+            let view = self.build_view(new_id, &url);
             self.tabs[idx].view = view;
             self.tabs[idx].zoom = 1.0;
             self.apply_site_zoom(idx);
         }
-        let bounds = self.content_rect();
+        if let Some(v) = &self.tabs[idx].view {
+            self.place_page(v);
+        }
+        // Pestaña que se recarga (estaba destruida): la página anterior sigue a la vista hasta que la
+        // nueva tenga contenido (reveal_now), en vez de mostrar una vista vacía mientras responde el servidor.
+        let hold = rebuilt
+            && !self.panel
+            && on_screen.is_some_and(|id| self.tab_idx(id).is_some_and(|i| self.tabs[i].view.is_some()));
         let tab = &mut self.tabs[idx];
         tab.last_active = Instant::now();
         if let Some(v) = &tab.view {
             let _ = v.set_memory_usage_level(MemoryUsageLevel::Normal);
-            let _ = v.set_bounds(bounds);
-            let _ = v.set_visible(!self.panel);
-            if !self.panel {
-                let _ = v.focus();
+            if !hold {
+                let _ = v.set_visible(!self.panel);
+                if !self.panel {
+                    let _ = v.focus();
+                }
             }
         }
-        if let Some(old) = prev.and_then(|p| self.tabs.get_mut(p)) {
-            old.last_active = Instant::now();
-            if let Some(v) = &old.view {
-                let _ = v.set_visible(false);
-                let _ = v.set_memory_usage_level(MemoryUsageLevel::Low);
+        for id in [prev_id, on_screen].into_iter().flatten() {
+            if id == new_id || (hold && Some(id) == on_screen) {
+                continue;
             }
+            if let Some(old) = self.tab_idx(id).map(|i| &mut self.tabs[i]) {
+                if Some(id) == prev_id {
+                    old.last_active = Instant::now();
+                }
+                if let Some(v) = &old.view {
+                    let _ = v.set_visible(false);
+                    let _ = v.set_memory_usage_level(MemoryUsageLevel::Low);
+                }
+            }
+        }
+        if hold {
+            self.reveal = Some(Reveal { tab: new_id, old: on_screen });
+            self.tabs[idx].loading = true;
+            let p = self.proxy.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(REVEAL_TIMEOUT);
+                let _ = p.send_event(UserEvent::Reveal(new_id));
+            });
         }
         if self.popup.kind.is_some() {
             raise(&self.popup_view);
@@ -965,13 +1135,71 @@ impl App {
         self.save_session();
     }
 
+    /// La pestaña que se recargaba ya tiene contenido (o se acabó la espera): se muestra y se oculta
+    /// la página que se había dejado a la vista.
+    fn reveal_now(&mut self, tab: u64) {
+        let Some(r) = self.reveal.filter(|r| r.tab == tab) else { return };
+        self.reveal = None;
+        trace::log(&format!("mostrar pestaña recargada id={tab}"));
+        if self.active_id() == tab {
+            if let Some(v) = self.active_view() {
+                let _ = v.set_visible(!self.panel);
+                if !self.panel {
+                    let _ = v.focus();
+                }
+            }
+        }
+        if let Some(i) = r.old.filter(|&o| o != tab).and_then(|o| self.tab_idx(o)) {
+            if let Some(v) = &self.tabs[i].view {
+                let _ = v.set_visible(false);
+                let _ = v.set_memory_usage_level(MemoryUsageLevel::Low);
+            }
+        }
+        if self.popup.kind.is_some() {
+            raise(&self.popup_view);
+        }
+    }
+
     fn new_tab(&mut self, url: &str) {
-        let id = self.alloc_id();
         let pos = (self.active + 1).min(self.tabs.len());
-        self.tabs.insert(pos, Tab::new(id, url, "", false)); // pos > active: el índice activo no se desplaza
+        // Pestaña nueva en blanco: se usa la vista que ya está creada de antemano (aparece al
+        // instante, sin crear un WebView en ese momento) y se prepara otra en segundo plano.
+        let tab = match self.spare.take().filter(|_| url == NEW_TAB) {
+            Some((id, view)) => {
+                let mut t = Tab::new(id, url, "", false);
+                t.view = Some(view);
+                t
+            }
+            None => Tab::new(self.alloc_id(), url, "", false),
+        };
+        self.tabs.insert(pos, tab); // pos > active: el índice activo no se desplaza
         self.activate(pos);
         if url == NEW_TAB {
             self.focus_address();
+            self.schedule_spare(Duration::from_millis(1200));
+        }
+    }
+
+    /// Prepara (más tarde, para no competir con lo que se está mostrando) la vista de la próxima pestaña nueva.
+    fn schedule_spare(&self, after: Duration) {
+        if self.spare.is_some() {
+            return;
+        }
+        let p = self.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            let _ = p.send_event(UserEvent::MakeSpare);
+        });
+    }
+
+    fn make_spare(&mut self) {
+        if self.spare.is_some() || self.quit {
+            return;
+        }
+        let id = self.alloc_id();
+        if let Some(view) = self.build_view(id, NEW_TAB) {
+            let _ = view.set_memory_usage_level(MemoryUsageLevel::Low);
+            self.spare = Some((id, view));
         }
     }
 
@@ -982,6 +1210,17 @@ impl App {
             self.hide_popup();
         }
         self.bg_run = None;
+        // Se cierra una de las dos pestañas de una recarga en curso: se resuelve antes de quitarla.
+        if let Some(r) = self.reveal {
+            if r.old == Some(id) {
+                self.reveal_now(r.tab);
+            } else if r.tab == id {
+                self.reveal = None;
+                if let Some(v) = r.old.and_then(|o| self.tab_idx(o)).and_then(|i| self.tabs[i].view.as_ref()) {
+                    let _ = v.set_visible(false);
+                }
+            }
+        }
         self.tabs.remove(idx); // destruye su WebView y libera su memoria
         if self.pending.as_ref().is_some_and(|p| p.tab == id) {
             self.pending = None;
@@ -1038,11 +1277,31 @@ impl App {
 
     fn handle(&mut self, ev: UserEvent) {
         match ev {
-            UserEvent::Ui(body) => self.on_ui(body),
-            UserEvent::Content { tab, src, body } => self.on_content(tab, src, body),
+            UserEvent::Ui(body) => {
+                let k = trace::kind_of(&body);
+                // Teclas y sugerencias llegan por cada tecla: no aportan y llenarían el archivo.
+                if !matches!(k, "suggest" | "pop-size" | "key-activity") {
+                    trace::log(&format!("barra: acción '{k}'"));
+                }
+                self.on_ui(body)
+            }
+            UserEvent::Content { tab, src, body } => {
+                let k = trace::kind_of(&body);
+                if !matches!(k, "state" | "page-click" | "field") {
+                    trace::log(&format!("página id={tab}: mensaje '{k}'"));
+                }
+                if k == "painted" {
+                    self.reveal_now(tab); // la página recargada ya tiene contenido: se muestra
+                    return;
+                }
+                self.on_content(tab, src, body)
+            }
             UserEvent::PageLoad { tab, url, finished } => {
+                trace::log(&format!("pagina {} id={tab} {url}", if finished { "TERMINÓ de cargar" } else { "empieza a cargar" }));
                 if !finished {
                     self.fields.remove(&tab); // página nueva: el campo anterior ya no existe
+                } else {
+                    self.reveal_now(tab);
                 }
                 let Some(i) = self.tab_idx(tab) else { return };
                 self.tabs[i].url = url.clone();
@@ -1081,7 +1340,18 @@ impl App {
             }
             // Pedido por la página (target=_blank / window.open): solo http(s). Con load_url el host
             // se saltaría el bloqueo de Chromium a file:, y una página podría abrir archivos locales.
+            UserEvent::MakeSpare => self.make_spare(),
+            UserEvent::Reveal(tab) => self.reveal_now(tab),
+            UserEvent::NavStart { tab } => {
+                if let Some(i) = self.tab_idx(tab) {
+                    if !self.tabs[i].loading {
+                        self.tabs[i].loading = true;
+                        self.render();
+                    }
+                }
+            }
             UserEvent::CleanNav { tab, url } => {
+                trace::log(&format!("navegación CANCELADA y relanzada sin parámetros de rastreo id={tab} {url}"));
                 if let Some(v) = self.tab_idx(tab).and_then(|i| self.tabs[i].view.as_ref()) {
                     let _ = v.load_url(&url);
                 }
@@ -1107,6 +1377,7 @@ impl App {
             UserEvent::AdblockEngine(r) => {
                 if self.settings.adblock {
                     *self.adblock.borrow_mut() = r.ok().and_then(|b| adblock::deserialize(&b));
+                    trace::log("motor adblock listo");
                 }
             }
             UserEvent::Dl(tab, e) => self.on_download(tab, e),
@@ -1130,10 +1401,17 @@ impl App {
                 }
             }
             UserEvent::Cleared(r) => self.result("clear-data", r),
+            UserEvent::Ping(_) => {}
         }
     }
 
     fn on_download(&mut self, tab: u64, e: DlEvent) {
+        match &e {
+            DlEvent::Ask { id } => trace::log(&format!("descarga {id}: pide carpeta (pestaña id={tab})")),
+            DlEvent::Started { id, path, total, .. } => trace::log(&format!("descarga {id}: empieza {path} ({total} bytes)")),
+            DlEvent::State { id, state, received } => trace::log(&format!("descarga {id}: {state} ({received} bytes)")),
+            DlEvent::Progress { .. } => {}
+        }
         match e {
             DlEvent::Ask { id } => {
                 // "Guardar como" en la última carpeta usada; cancelar el diálogo cancela la descarga.
@@ -1337,13 +1615,14 @@ impl App {
         let t = v["t"].as_str().unwrap_or("").to_string();
         let id = v["id"].as_u64().unwrap_or(0);
         match t.as_str() {
-            "ready" => self.render(),
+            "ready" => { trace::log("barra lista (JS cargado, ya acepta clics)"); self.render() }
             "navigate" => {
                 let u = take_str(&mut v, "url");
                 self.navigate(&u);
             }
             "open-url" => {
                 let url = take_str(&mut v, "url");
+                trace::log(&format!("CLIC EN MARCADOR/historial -> {url}"));
                 if v["newTab"].as_bool().unwrap_or(false) {
                     self.new_tab(&normalize(&url, self.settings.search_template()));
                 } else {
@@ -1776,6 +2055,9 @@ impl App {
                         }
                     }
                     self.settings = s;
+                    // La vista de reserva se armó con la configuración anterior (tema, filtros): se rehace.
+                    self.spare = None;
+                    self.schedule_spare(Duration::from_secs(1));
                     store::save(&self.paths.settings, &self.settings);
                     self.apply_theme();
                     if now && !was {
@@ -2160,21 +2442,23 @@ impl App {
             let normal = if suspend > 0 { Duration::from_secs(suspend * 60) } else { Duration::MAX };
             let after = if low_memory { normal.min(LOW_MEMORY_SUSPEND) } else { normal };
             for (i, t) in self.tabs.iter_mut().enumerate() {
-                if i != active
+                let eligible = i != active
                     && !t.pinned
                     && !t.in_call // Meet/Teams: suspenderla corta la llamada
                     && t.view.is_some()
                     && !downloading.contains(&t.id)
-                    && t.last_active.elapsed() >= after
-                    && !t.view.as_ref().is_some_and(playing_audio) // no cortar música/videos de fondo
-                {
-                    t.url = t.live_url(); // la página donde quedó, no la de la carga inicial
-                    t.restore = t.scroll_y > 0.0 || t.media_t > 5.0;
-                    t.view = None; // destruye el renderer de la pestaña
-                    self.adblock_hooked.remove(&t.id);
-                    t.loading = false;
-                    changed = true;
+                    && t.last_active.elapsed() >= after;
+                if !eligible || t.view.as_ref().is_some_and(playing_audio) {
+                    continue; // no cortar música/videos de fondo
                 }
+                t.url = t.live_url(); // la página donde quedó, no la de la carga inicial
+                t.restore = t.scroll_y > 0.0 || t.media_t > 5.0;
+                let dt = Instant::now();
+                t.view = None; // destruye el renderer de la pestaña
+                trace::log(&format!("suspender (destruir vista) {} ms: {}", dt.elapsed().as_millis(), t.url));
+                self.adblock_hooked.remove(&t.id);
+                t.loading = false;
+                changed = true;
             }
         }
         if self.vault.is_unlocked() && self.vault.idle_for() >= Duration::from_secs(self.settings.autolock_minutes * 60) {
@@ -2185,6 +2469,18 @@ impl App {
         self.favicons.flush();
         if changed {
             self.render();
+        }
+        // Foto del estado cada ~5 minutos (10 vueltas de 30 s).
+        if trace::TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 10 == 0 {
+            let live = self.tabs.iter().filter(|t| t.view.is_some()).count();
+            trace::log(&format!(
+                "estado: {} pestañas ({live} vivas, {} suspendidas), RAM libre {} MB, bloqueos de anuncios {} / {} peticiones revisadas",
+                self.tabs.len(),
+                self.tabs.len() - live,
+                available_memory_mb().unwrap_or(0),
+                trace::BLOCKED.load(std::sync::atomic::Ordering::Relaxed),
+                trace::CHECKED.load(std::sync::atomic::Ordering::Relaxed),
+            ));
         }
         self.next_tick = Instant::now() + HOUSEKEEPING_EVERY;
     }
@@ -2299,6 +2595,93 @@ fn hook_fullscreen(webview: &webview2_com::Microsoft::Web::WebView2::Win32::ICor
     let mut token = 0i64;
     unsafe {
         let _ = webview.add_ContainsFullScreenElementChanged(&handler, &mut token);
+    }
+}
+
+/// Diagnóstico: registra en el trace cuando un proceso de WebView2 (red, GPU, renderer…) falla.
+fn hook_process_failed(webview: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2, tab: u64) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    use webview2_com::ProcessFailedEventHandler;
+    use windows::core::Interface;
+    let handler = ProcessFailedEventHandler::create(Box::new(move |_, args: Option<ICoreWebView2ProcessFailedEventArgs>| {
+        let Some(args) = args else { return Ok(()) };
+        let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+        unsafe { args.ProcessFailedKind(&mut kind)? };
+        let (mut reason, mut code, mut desc) = (COREWEBVIEW2_PROCESS_FAILED_REASON::default(), 0i32, String::new());
+        if let Ok(a2) = args.cast::<ICoreWebView2ProcessFailedEventArgs2>() {
+            unsafe {
+                let _ = a2.Reason(&mut reason);
+                let _ = a2.ExitCode(&mut code);
+                let mut p = windows::core::PWSTR::null();
+                if a2.ProcessDescription(&mut p).is_ok() {
+                    desc = webview2_com::take_pwstr(p);
+                }
+            }
+        }
+        trace::log(&format!(
+            "PROCESO WEBVIEW2 FALLÓ (pestaña id={tab}): tipo={} razón={} código={code} {desc}",
+            kind.0, reason.0
+        ));
+        Ok(())
+    }));
+    let mut token = 0i64;
+    unsafe {
+        let _ = webview.add_ProcessFailed(&handler, &mut token);
+    }
+    // Navegaciones que fallan (sin red, DNS, certificado, cancelada…): el código dice por qué.
+    let nav = webview2_com::NavigationCompletedEventHandler::create(Box::new(
+        move |_, args: Option<ICoreWebView2NavigationCompletedEventArgs>| {
+            let Some(args) = args else { return Ok(()) };
+            let mut ok = windows::core::BOOL::default();
+            unsafe { args.IsSuccess(&mut ok)? };
+            if !ok.as_bool() {
+                let mut st = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                unsafe { args.WebErrorStatus(&mut st)? };
+                let http = args
+                    .cast::<ICoreWebView2NavigationCompletedEventArgs2>()
+                    .ok()
+                    .and_then(|a| {
+                        let mut c = 0i32;
+                        unsafe { a.HttpStatusCode(&mut c).ok().map(|_| c) }
+                    })
+                    .unwrap_or(0);
+                trace::log(&format!(
+                    "NAVEGACIÓN FALLÓ id={tab}: error web={} ({}) http={http}",
+                    st.0,
+                    web_error_name(st.0)
+                ));
+            }
+            Ok(())
+        },
+    ));
+    let mut token = 0i64;
+    unsafe {
+        let _ = webview.add_NavigationCompleted(&nav, &mut token);
+    }
+}
+
+fn web_error_name(c: i32) -> &'static str {
+    match c {
+        1 => "certificado: nombre no coincide",
+        2 => "certificado vencido",
+        3 => "certificado de cliente con errores",
+        4 => "certificado revocado",
+        5 => "certificado inválido",
+        6 => "servidor no responde",
+        7 => "tiempo agotado",
+        8 => "error del servidor",
+        9 => "conexión abortada",
+        10 => "conexión reiniciada",
+        11 => "SIN CONEXIÓN a internet",
+        12 => "no se pudo conectar",
+        13 => "DNS: host no encontrado",
+        14 => "cancelada (otra navegación o el navegador)",
+        15 => "redirección inválida",
+        16 => "error inesperado",
+        17 => "requiere credenciales",
+        18 => "requiere proxy con credenciales",
+        0 => "desconocido",
+        _ => "otro",
     }
 }
 
@@ -2549,3 +2932,4 @@ mod zoom_tests {
         assert_eq!(zoom_step(1.13, 1), 1.25); // zoom libre (Ctrl+rueda) salta al siguiente nivel
     }
 }
+

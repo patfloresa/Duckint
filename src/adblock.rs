@@ -127,6 +127,7 @@ pub fn hook(webview: &ICoreWebView2, engine: Shared) {
         let Ok(env) = webview.cast::<ICoreWebView2_2>().and_then(|w| w.Environment()) else { return };
         let handler = WebResourceRequestedEventHandler::create(Box::new(move |sender, args| {
             let (Some(wv), Some(args)) = (sender, args) else { return Ok(()) };
+            crate::trace::CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let guard = engine.borrow();
             let Some(eng) = guard.as_ref() else { return Ok(()) };
             let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
@@ -142,6 +143,8 @@ pub fn hook(webview: &ICoreWebView2, engine: Shared) {
             let src = take_pwstr(p);
             let Ok(req) = adblock::request::Request::new(&url, &src, kind(ctx), "GET") else { return Ok(()) };
             if eng.check_network_request(&req).should_block() {
+                crate::trace::BLOCKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::trace::log(&format!("BLOQUEADO [{}] {} (página {})", kind(ctx), url, src));
                 let resp = env.CreateWebResourceResponse(None, 403, w!("Blocked"), w!(""))?;
                 args.SetResponse(&resp)?;
             }
