@@ -11,6 +11,15 @@ cargo build --release
 .\target\release\Duckint.exe
 ```
 
+Para instalarlo (compila, copia a `%LOCALAPPDATA%\Programs\Duckint`, lo registra como navegador
+en HKCU y reapunta los accesos directos):
+
+```powershell
+.\tools\instalar.ps1            # -SinBuild para instalar el exe ya compilado
+```
+
+Después se elige como predeterminado en Configuración → Aplicaciones predeterminadas → Duckint.
+
 ## Qué hace
 
 | Función | Detalle |
