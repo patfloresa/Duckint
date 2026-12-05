@@ -1114,7 +1114,7 @@ impl App {
                 }
                 if let Some(v) = &old.view {
                     let _ = v.set_visible(false);
-                    let _ = v.set_memory_usage_level(MemoryUsageLevel::Low);
+                    background_memory(v, old.in_call);
                 }
             }
         }
@@ -1152,7 +1152,7 @@ impl App {
         if let Some(i) = r.old.filter(|&o| o != tab).and_then(|o| self.tab_idx(o)) {
             if let Some(v) = &self.tabs[i].view {
                 let _ = v.set_visible(false);
-                let _ = v.set_memory_usage_level(MemoryUsageLevel::Low);
+                background_memory(v, self.tabs[i].in_call);
             }
         }
         if self.popup.kind.is_some() {
@@ -2771,6 +2771,17 @@ fn clear_browsing_data(
     }));
     unsafe { profile.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS(k), &done) }
         .map_err(|e| format!("No se pudieron borrar los datos: {e}"))
+}
+
+/// Pestaña que pasa a segundo plano: memoria baja, salvo si suena algo o está en llamada.
+/// Con MemoryUsageLevel::Low WebView2 purga el reproductor del renderer; al volver, Netflix
+/// lo rearma y, sin gesto del usuario, la política de autoplay solo le deja seguir en silencio.
+fn background_memory(view: &WebView, in_call: bool) {
+    if in_call || playing_audio(view) {
+        trace::log("segundo plano con audio/llamada: se deja en memoria normal");
+        return;
+    }
+    let _ = view.set_memory_usage_level(MemoryUsageLevel::Low);
 }
 
 /// ¿La pestaña está reproduciendo audio? (no se suspende, igual que en Chrome)
