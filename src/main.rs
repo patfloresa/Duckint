@@ -48,6 +48,8 @@ const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(30);
 /// Con menos RAM libre que esto en Windows, las pestañas de fondo se suspenden tras 5 minutos.
 const LOW_MEMORY_MB: u64 = 800;
 const LOW_MEMORY_SUSPEND: Duration = Duration::from_secs(5 * 60);
+/// La pestaña de reserva (Ctrl+T instantáneo) solo se mantiene con al menos esta RAM libre en el PC.
+const SPARE_MIN_FREE_MB: u64 = 2048;
 const NEW_TAB: &str = "about:blank";
 const TOOLBAR_HTML: &str = include_str!("toolbar.html");
 const POPUP_HTML: &str = include_str!("popup.html");
@@ -1194,6 +1196,10 @@ impl App {
 
     fn make_spare(&mut self) {
         if self.spare.is_some() || self.quit {
+            return;
+        }
+        if available_memory_mb().is_some_and(|mb| mb < SPARE_MIN_FREE_MB) {
+            trace::log("poca RAM libre: sin pestaña de reserva");
             return;
         }
         let id = self.alloc_id();
@@ -2437,7 +2443,14 @@ impl App {
         let suspend = self.settings.suspend_minutes;
         let downloading: HashSet<u64> = self.dl_tab.values().copied().collect();
         // Con poca RAM libre en el PC se suspende antes, para que la pestaña activa no tenga que paginar.
-        let low_memory = available_memory_mb().is_some_and(|mb| mb < LOW_MEMORY_MB);
+        let free_mb = available_memory_mb();
+        let low_memory = free_mb.is_some_and(|mb| mb < LOW_MEMORY_MB);
+        if self.spare.is_some() && free_mb.is_some_and(|mb| mb < SPARE_MIN_FREE_MB) {
+            self.spare = None; // se libera la vista de reserva; Ctrl+T creará la vista en el momento
+            trace::log("poca RAM libre: se descarta la pestaña de reserva");
+        } else if self.spare.is_none() && free_mb.is_some_and(|mb| mb >= SPARE_MIN_FREE_MB) {
+            self.schedule_spare(Duration::from_secs(1)); // volvió a haber RAM de sobra
+        }
         if suspend > 0 || low_memory {
             let normal = if suspend > 0 { Duration::from_secs(suspend * 60) } else { Duration::MAX };
             let after = if low_memory { normal.min(LOW_MEMORY_SUSPEND) } else { normal };
@@ -2494,18 +2507,22 @@ struct ViewOpts {
     gpu: bool,
 }
 
-/// Lo que wry pone por defecto: al pasar argumentos propios se reemplaza, así que se repite.
-const WRY_DEFAULT_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
+/// Lo que wry pone por defecto (al pasar argumentos propios se reemplaza, así que se repite) más dos
+/// ahorros de memoria: sin caché atrás/adelante (la página anterior no queda congelada en RAM) y sin
+/// el renderer vacío que Chromium deja listo de antemano. Todas las vistas usan los mismos argumentos:
+/// WebView2 rechaza vistas de un mismo perfil con argumentos distintos.
+const BROWSER_ARGS: &str =
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,SpareRendererForSitePerProcess";
 
 const PRIVATE_PREFIX: &str = "Duckint-privada-";
 
 fn web_builder<'a>(ctx: &'a mut WebContext, opts: &ViewOpts) -> WebViewBuilder<'a> {
     let b = WebViewBuilder::new_with_web_context(ctx).with_incognito(opts.private);
     if opts.gpu {
-        b
+        b.with_additional_browser_args(BROWSER_ARGS)
     } else {
         // Sin GPU: todo (incluido el video) lo dibuja y decodifica la CPU.
-        b.with_additional_browser_args(&format!("{WRY_DEFAULT_ARGS} --disable-gpu"))
+        b.with_additional_browser_args(&format!("{BROWSER_ARGS} --disable-gpu"))
     }
 }
 
