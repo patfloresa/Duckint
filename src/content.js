@@ -53,6 +53,9 @@
     } else if (e.ctrlKey && e.shiftKey && !e.altKey && k === 'n') {
       e.preventDefault();
       post({ t: 'key', k: 'n' }); // ventana privada
+    } else if (e.ctrlKey && e.shiftKey && !e.altKey && k === 't') {
+      e.preventDefault();
+      post({ t: 'key', k: 'reopen' }); // reabrir la última pestaña cerrada
     }
   }, true);
 

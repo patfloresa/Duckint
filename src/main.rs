@@ -209,6 +209,17 @@ impl Tab {
     }
 }
 
+/// Lo que se recuerda de una pestaña cerrada para reabrirla.
+struct ClosedTab {
+    url: String,
+    title: String,
+    pinned: bool,
+    index: usize,
+}
+
+/// Cuántas pestañas cerradas se recuerdan.
+const MAX_CLOSED: usize = 25;
+
 #[derive(Clone, Copy)]
 struct Reveal {
     /// Pestaña activa cuya vista se está recargando (todavía oculta).
@@ -282,6 +293,8 @@ struct App {
     adblock_hooked: HashSet<u64>,
     /// Vista en blanco creada de antemano para que la próxima pestaña nueva aparezca al instante.
     spare: Option<(u64, WebView)>,
+    /// Pestañas cerradas, la última al final (Ctrl+Shift+T las reabre). Solo en memoria.
+    closed: Vec<ClosedTab>,
     /// Pestaña recargándose oculta mientras se sostiene la página anterior en pantalla.
     reveal: Option<Reveal>,
     /// Anti-rastreo (prevención estricta, GPC y limpieza de URLs); lo leen los handlers de cada pestaña.
@@ -447,6 +460,7 @@ fn main() {
         adblock: Rc::new(RefCell::new(None)),
         adblock_hooked: HashSet::new(),
         spare: None,
+        closed: Vec::new(),
         reveal: None,
         antitrack: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(settings.antitrack)),
         last_fill: None,
@@ -1227,6 +1241,14 @@ impl App {
                 }
             }
         }
+        let t = &self.tabs[idx];
+        let url = t.live_url();
+        if url != NEW_TAB && !url.is_empty() {
+            if self.closed.len() >= MAX_CLOSED {
+                self.closed.remove(0);
+            }
+            self.closed.push(ClosedTab { url, title: t.title.clone(), pinned: t.pinned, index: idx });
+        }
         self.tabs.remove(idx); // destruye su WebView y libera su memoria
         if self.pending.as_ref().is_some_and(|p| p.tab == id) {
             self.pending = None;
@@ -1249,6 +1271,26 @@ impl App {
             }
             self.render();
             self.save_session();
+        }
+    }
+
+    /// Ctrl+Shift+T: reabre la última pestaña cerrada en su posición y la muestra.
+    fn reopen_closed(&mut self) {
+        let Some(c) = self.closed.pop() else { return };
+        // Si solo queda la pestaña en blanco que apareció al cerrar la última, se reemplaza.
+        let lone_blank = self.tabs.len() == 1 && self.tabs[0].url == NEW_TAB && self.tabs[0].live_url() == NEW_TAB;
+        let id = self.alloc_id();
+        let pos = c.index.min(self.tabs.len());
+        if pos <= self.active && !self.tabs.is_empty() {
+            self.active += 1; // la pestaña activa se desplaza una posición
+        }
+        self.tabs.insert(pos, Tab::new(id, &c.url, &c.title, c.pinned));
+        if lone_blank {
+            let blank = self.tabs[if pos == 0 { 1 } else { 0 }].id;
+            self.close_tab(blank);
+        }
+        if let Some(i) = self.tab_idx(id) {
+            self.activate(i);
         }
     }
 
@@ -1572,6 +1614,7 @@ impl App {
                     "j" => self.toggle_downloads(),
                     "f" => self.find_open(),
                     "n" => open_private_window(),
+                    "reopen" => self.reopen_closed(),
                     _ => {}
                 }
             }
@@ -1644,6 +1687,7 @@ impl App {
                 None => self.activate(self.active),
             },
             "new-tab" => self.new_tab(NEW_TAB),
+            "reopen-tab" => self.reopen_closed(),
             "close-tab" => self.close_tab(id),
             "select-tab" => {
                 if let Some(i) = self.tab_idx(id) {

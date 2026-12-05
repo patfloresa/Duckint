@@ -37,7 +37,7 @@ Después se elige como predeterminado en Configuración → Aplicaciones predete
 | Bloqueo de anuncios | `⋮ → Configuración`. Motor `adblock` de Brave con EasyList + EasyPrivacy (en `%LOCALAPPDATA%\Navegador\adblock`, se renuevan cada 4 días). |
 | Navegador predeterminado | `⋮ → Configuración → Registrar Duckint como navegador`. Si ya hay un Duckint abierto, los enlaces llegan como pestañas nuevas a esa ventana. |
 
-Atajos: `Ctrl+T`, `Ctrl+W`, `Ctrl+L`, `Ctrl+F`, `Ctrl+H` (historial), `Ctrl+J` (descargas), `Ctrl+Mayús+N`, `F5`, `Alt+←/→`; clic medio en una pestaña la cierra. Ventana sin marco: se arrastra desde la zona de pestañas, doble clic maximiza. Las pestañas se reordenan arrastrándolas.
+Atajos: `Ctrl+T`, `Ctrl+W`, `Ctrl+Mayús+T` (reabrir la última pestaña cerrada), `Ctrl+L`, `Ctrl+F`, `Ctrl+H` (historial), `Ctrl+J` (descargas), `Ctrl+Mayús+N`, `F5`, `Alt+←/→`; clic medio en una pestaña la cierra. Ventana sin marco: se arrastra desde la zona de pestañas, doble clic maximiza. Las pestañas se reordenan arrastrándolas.
 
 ## Ajustes
 

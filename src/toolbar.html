@@ -717,7 +717,8 @@
   document.addEventListener('keydown', (e) => {
     const k = (e.key || '').toLowerCase();
     if (e.key === 'Escape' && panelName) closePanel();
-    if (e.ctrlKey && k === 't') { e.preventDefault(); send({ t: 'new-tab' }); }
+    if (e.ctrlKey && !e.shiftKey && k === 't') { e.preventDefault(); send({ t: 'new-tab' }); }
+    if (e.ctrlKey && e.shiftKey && k === 't') { e.preventDefault(); send({ t: 'reopen-tab' }); }
     if (e.ctrlKey && k === 'w') { e.preventDefault(); send({ t: 'key', k: 'w' }); }
     if (e.ctrlKey && k === 'l') { e.preventDefault(); addr.focus(); }
     if (e.ctrlKey && k === 'h') { e.preventDefault(); openPanel('history'); }
