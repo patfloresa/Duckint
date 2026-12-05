@@ -45,9 +45,9 @@ const POPUP_W: f64 = 360.0;
 /// Distancia entre la burbuja de contraseñas y el campo de login (queda a su izquierda).
 const FIELD_GAP: f64 = 80.0;
 const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(30);
-/// Con menos RAM libre que esto en Windows, las pestañas de fondo se suspenden tras 1 minuto.
-const LOW_MEMORY_MB: u64 = 1500;
-const LOW_MEMORY_SUSPEND: Duration = Duration::from_secs(60);
+/// Con menos RAM libre que esto en Windows, las pestañas de fondo se suspenden tras 5 minutos.
+const LOW_MEMORY_MB: u64 = 800;
+const LOW_MEMORY_SUSPEND: Duration = Duration::from_secs(5 * 60);
 const NEW_TAB: &str = "about:blank";
 const TOOLBAR_HTML: &str = include_str!("toolbar.html");
 const POPUP_HTML: &str = include_str!("popup.html");
