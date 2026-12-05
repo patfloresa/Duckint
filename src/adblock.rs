@@ -23,6 +23,11 @@ const LISTS: &[(&str, &str)] = &[
     ("easylist.txt", "https://easylist.to/easylist/easylist.txt"),
     ("easyprivacy.txt", "https://easylist.to/easylist/easyprivacy.txt"),
 ];
+/// Excepciones propias: reglas de las listas que rompen sitios.
+/// - `/generate_204`: sondeo de conexión de Google. EasyPrivacy lo bloquea (`/generate_204?$image`)
+///   y Gmail, al no recibir el 204, cree que no hay internet: "Sin conexión" y la barra cargando sin fin.
+const EXCEPTIONS: &str = "@@/generate_204";
+
 const MAX_AGE: Duration = Duration::from_secs(4 * 24 * 3600);
 
 fn dir(local: &Path) -> PathBuf {
@@ -84,6 +89,7 @@ pub fn build(local: &Path) -> Result<Vec<u8>, String> {
         let text = std::fs::read_to_string(dir(local).join(file)).map_err(|e| format!("{file}: {e}"))?;
         set.add_filter_list(text, adblock::lists::ParseOptions::default());
     }
+    set.add_filter_list(EXCEPTIONS.to_string(), adblock::lists::ParseOptions::default());
     Ok(adblock::Engine::new_with_filter_set(set).serialize())
 }
 
@@ -152,5 +158,24 @@ pub fn hook(webview: &ICoreWebView2, engine: Shared) {
         }));
         let mut token = 0i64;
         let _ = webview.add_WebResourceRequested(&handler, &mut token);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EXCEPTIONS;
+
+    #[test]
+    fn no_bloquea_sondeo_de_conexion() {
+        let mut set = adblock::lists::FilterSet::new(false);
+        set.add_filter_list("/generate_204?$image\n||doubleclick.net^".to_string(), Default::default());
+        set.add_filter_list(EXCEPTIONS.to_string(), Default::default());
+        let eng = adblock::Engine::new_with_filter_set(set);
+        let check = |url: &str, kind: &str| {
+            let req = adblock::request::Request::new(url, "https://mail.google.com/mail/u/0/", kind, "GET").unwrap();
+            eng.check_network_request(&req).should_block()
+        };
+        assert!(!check("https://mail.google.com/generate_204?vAas0g", "image"));
+        assert!(check("https://ad.doubleclick.net/x", "image")); // el resto sigue bloqueándose
     }
 }
