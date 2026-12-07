@@ -35,6 +35,8 @@
   @keyframes tabin { from { flex-basis: 0; min-width: 0; padding-left: 0; padding-right: 0; opacity: 0; } }
   .tab.pinned { flex: 0 0 auto; min-width: 0; }
   .tab.dragging, .tab.settling { position: relative; z-index: 2; box-shadow: 0 2px 10px rgba(0,0,0,.28); pointer-events: none; }
+  /* fuera de la barra: al soltar se va a una ventana nueva */
+  .tab.tearing { opacity: .45; }
   .tab.shifting { transition: transform .15s ease; }
   .tab.settling { transition: transform .13s ease-out; }
   body.tabdrag, body.tabdrag * { cursor: grabbing !important; }
@@ -225,7 +227,13 @@
   // El DOM no cambia hasta soltar: entonces la pestaña se desliza a su lugar y se avisa la posición final.
   let drag = null, pendingRender = false, settling = false;
   function startTabDrag(e, id) {
-    drag = { id, node: e.currentTarget, startX: e.clientX, active: false, to: -1 };
+    drag = { id, node: e.currentTarget, startX: e.clientX, startY: e.clientY, active: false, to: -1, out: false };
+  }
+  // ¿El puntero salió de la franja de pestañas lo bastante como para sacar la pestaña a otra ventana?
+  // Mientras se arrastra, la barra sigue recibiendo el mouse aunque esté fuera de la ventana.
+  function outsideStrip(e) {
+    const s = $('tabs').getBoundingClientRect();
+    return e.clientY > s.bottom + 40 || e.clientY < -30 || e.clientX < -30 || e.clientX > innerWidth + 30;
   }
   function beginDrag() {
     const tabs = [...$('tabs').querySelectorAll('.tab')];
@@ -255,9 +263,22 @@
     if (!drag.node.isConnected) drag.node = document.getElementById('tab-' + drag.id); // la barra se redibujó al seleccionar
     if (!drag.node) { drag = null; return; }
     if (!drag.active) {
-      if (Math.abs(e.clientX - drag.startX) < 6) return; // umbral: un clic no es arrastre
+      // umbral: un clic no es arrastre
+      if (Math.abs(e.clientX - drag.startX) < 6 && Math.abs(e.clientY - drag.startY) < 6) return;
       beginDrag();
     }
+    const out = outsideStrip(e);
+    if (out !== drag.out) {
+      drag.out = out;
+      drag.node.classList.toggle('tearing', out);
+      if (out) { // las vecinas vuelven a su lugar: la pestaña se va de esta ventana
+        drag.to = drag.from;
+        drag.tabs.forEach((t) => { if (t !== drag.node) t.style.transform = ''; });
+      } else {
+        drag.to = -1; // se recalcula abajo
+      }
+    }
+    if (out) return;
     const dx = Math.min(drag.maxDx, Math.max(drag.minDx, e.clientX - drag.startX));
     drag.node.style.transform = `translateX(${dx}px)`;
     // Lugar nuevo: cuántas vecinas quedaron con su centro a la izquierda del centro de la arrastrada.
@@ -278,11 +299,18 @@
       });
     }
   });
-  document.addEventListener('mouseup', () => {
+  document.addEventListener('mouseup', (e) => {
     if (!drag) return;
     const d = drag; drag = null;
     document.body.classList.remove('tabdrag');
     if (!d.active) { if (pendingRender) { pendingRender = false; render(); } return; }
+    if (d.out) {
+      // Soltada fuera: a una ventana nueva en ese punto de la pantalla (píxeles físicos).
+      for (const t of d.tabs) { t.classList.remove('shifting', 'dragging', 'tearing'); t.style.transform = ''; }
+      send({ t: 'tear-tab', id: d.id, x: e.screenX * devicePixelRatio, y: e.screenY * devicePixelRatio });
+      if (pendingRender) { pendingRender = false; render(); }
+      return;
+    }
     // La pestaña se desliza a su hueco; recién entonces se reordena el DOM y se avisa.
     d.node.classList.remove('dragging');
     d.node.classList.add('settling');

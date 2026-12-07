@@ -20,10 +20,28 @@ pub struct SessionTab {
     pub pinned: bool,
 }
 
+/// Pestañas de una ventana y su posición/tamaño en pantalla (unidades físicas).
+#[derive(Serialize, Deserialize, Default)]
+pub struct SessionWin {
+    pub tabs: Vec<SessionTab>,
+    pub active: usize,
+    #[serde(default)]
+    pub bounds: Option<(i32, i32, u32, u32)>,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+/// La primera ventana va en `tabs`/`active` (formato de siempre); las demás, en `windows`.
 #[derive(Serialize, Deserialize, Default)]
 pub struct Session {
     pub tabs: Vec<SessionTab>,
     pub active: usize,
+    #[serde(default)]
+    pub bounds: Option<(i32, i32, u32, u32)>,
+    #[serde(default)]
+    pub maximized: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<SessionWin>,
 }
 
 pub const ENGINES: &[(&str, &str, &str)] = &[

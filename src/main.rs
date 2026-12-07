@@ -26,9 +26,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use store::{Bookmark, Session, SessionTab, Settings};
 use tao::event::{Event, StartCause, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
 use tao::platform::windows::WindowBuilderExtWindows;
-use tao::window::{Window, WindowBuilder};
+use tao::window::{Window, WindowBuilder, WindowId};
 use vault::Vault;
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{
@@ -56,11 +56,13 @@ const POPUP_HTML: &str = include_str!("popup.html");
 const CONTENT_JS: &str = include_str!("content.js");
 
 enum UserEvent {
-    Ui(String),
+    /// Mensaje de la barra o la burbuja de una ventana.
+    Ui { win: WindowId, body: String },
     Content { tab: u64, src: String, body: String },
     PageLoad { tab: u64, url: String, finished: bool },
     Title { tab: u64, title: String },
-    OpenTab(String),
+    /// Una página pide abrir un enlace en pestaña nueva (target=_blank, window.open).
+    OpenTab { tab: u64, url: String },
     Dl(u64, DlEvent),
     Favicon { tab: u64, url: String, png: Vec<u8> },
     /// Íconos leídos de Brave en segundo plano: encontrados y hosts buscados.
@@ -263,17 +265,46 @@ struct Popup {
     focus: bool,
 }
 
-// Orden de campos = orden de destrucción: primero las vistas web, al final la ventana.
-struct App {
+/// Una ventana del navegador: su barra, su burbuja y sus pestañas.
+/// Orden de campos = orden de destrucción: primero las vistas web, al final la ventana.
+struct Win {
     tabs: Vec<Tab>,
     popup_view: WebView,
     toolbar: WebView,
-    ctx: WebContext,
     active: usize,
-    next_id: u64,
-    next_tick: Instant,
     panel: bool,
     popup: Popup,
+    /// Carpeta mostrada en la burbuja de la barra (para que otro clic la cierre).
+    open_folder: Option<String>,
+    /// Pestaña con un elemento en pantalla completa: la ventana ocupa el monitor y la barra se oculta.
+    fullscreen: Option<u64>,
+    /// Pestaña recargándose oculta mientras se sostiene la página anterior en pantalla.
+    reveal: Option<Reveal>,
+    maximized: bool,
+    window: Window,
+}
+
+/// Arrastre de una pestaña fuera de la barra: se hace al terminar el evento, cuando hay acceso al
+/// bucle de eventos para crear la ventana nueva.
+struct Tear {
+    tab: u64,
+    /// Punto de la pantalla donde se soltó (píxeles físicos).
+    x: i32,
+    y: i32,
+}
+
+// Orden de campos = orden de destrucción: primero las ventanas (y sus vistas), después el perfil.
+struct App {
+    /// Ventana sobre la que se trabaja: la enfocada, o la del evento que se está atendiendo.
+    w: Win,
+    /// El resto de las ventanas (sin orden).
+    others: Vec<Win>,
+    /// Última ventana enfocada por el usuario: recibe los enlaces externos y los avisos globales.
+    focused: WindowId,
+    tear: Option<Tear>,
+    ctx: WebContext,
+    next_id: u64,
+    next_tick: Instant,
     pending: Option<Pending>,
     /// Sitios donde se cerró la burbuja de guardar en esta sesión (no se vuelve a ofrecer hasta reiniciar).
     dismissed: HashSet<String>,
@@ -295,8 +326,6 @@ struct App {
     spare: Option<(u64, WebView)>,
     /// Pestañas cerradas, la última al final (Ctrl+Shift+T las reabre). Solo en memoria.
     closed: Vec<ClosedTab>,
-    /// Pestaña recargándose oculta mientras se sostiene la página anterior en pantalla.
-    reveal: Option<Reveal>,
     /// Anti-rastreo (prevención estricta, GPC y limpieza de URLs); lo leen los handlers de cada pestaña.
     antitrack: privacy::Flag,
     /// Último relleno (pestaña, origen, usuario): en logins de dos pasos la contraseña se completa sola.
@@ -306,10 +335,6 @@ struct App {
     bookmarks: Vec<Bookmark>,
     /// Carpetas de marcadores, en orden. Un marcador con `folder` vacío va suelto en la barra.
     folders: Vec<String>,
-    /// Carpeta mostrada en la burbuja de la barra (para que otro clic la cierre).
-    open_folder: Option<String>,
-    /// Pestaña con un elemento en pantalla completa: la ventana ocupa el monitor y la barra se oculta.
-    fullscreen: Option<u64>,
     history: History,
     favicons: favicons::Favicons,
     downloads: Vec<Download>,
@@ -323,8 +348,6 @@ struct App {
     /// Último atajo recibido de una página (freno contra abrir pestañas en bucle).
     last_key: Instant,
     quit: bool,
-    maximized: bool,
-    window: Window,
 }
 
 fn main() {
@@ -382,55 +405,10 @@ fn main() {
     let settings: Settings = store::load(&paths.settings);
     let opts = ViewOpts { private, gpu: settings.gpu };
 
-    let window = WindowBuilder::new()
-        .with_title(if private { "Duckint (privada)" } else { "Duckint" })
-        .with_window_icon(tao::platform::windows::IconExtWindows::from_resource(1, None).ok())
-        .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 820.0))
-        .with_min_inner_size(tao::dpi::LogicalSize::new(560.0, 380.0))
-        // Sin barra de título de Windows: la zona de pestañas hace de barra (arrastrar, doble clic, botones).
-        .with_decorations(false)
-        .with_undecorated_shadow(true)
-        .build(&event_loop)
-        .expect("no se pudo crear la ventana");
-    window.set_theme(tao_theme(&settings.theme));
-    round_window(&window);
-
     // Perfil de WebView2 (cookies = sesiones iniciadas, caché). Las contraseñas NO van aquí.
     let mut ctx = WebContext::new(Some(local.join("perfil")));
-    let (w, _) = logical_size(&window);
-    let p = proxy.clone();
-    let toolbar = web_builder(&mut ctx, &opts)
-        .with_html(TOOLBAR_HTML)
-        // La barra y la burbuja solo muestran su propio HTML: tienen acceso total al IPC.
-        .with_navigation_handler(|url| guard::chrome_nav_ok(&url))
-        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-        .with_bounds(rect(0.0, 0.0, w, TOOLBAR_H))
-        .with_theme(wry_theme(&settings.theme))
-        .with_devtools(cfg!(debug_assertions))
-        .with_ipc_handler(move |req| {
-            if guard::chrome_nav_ok(&req.uri().to_string()) {
-                let _ = p.send_event(UserEvent::Ui(req.into_body()));
-            }
-        })
-        .build_as_child(&window)
-        .expect("no se pudo crear la barra (¿está instalado WebView2?)");
-    let p = proxy.clone();
-    let popup_view = web_builder(&mut ctx, &opts)
-        .with_html(POPUP_HTML)
-        // La barra y la burbuja solo muestran su propio HTML: tienen acceso total al IPC.
-        .with_navigation_handler(|url| guard::chrome_nav_ok(&url))
-        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-        .with_bounds(rect(0.0, POPUP_Y, POPUP_W, 120.0))
-        .with_visible(false)
-        .with_theme(wry_theme(&settings.theme))
-        .with_devtools(cfg!(debug_assertions))
-        .with_ipc_handler(move |req| {
-            if guard::chrome_nav_ok(&req.uri().to_string()) {
-                let _ = p.send_event(UserEvent::Ui(req.into_body()));
-            }
-        })
-        .build_as_child(&window)
-        .expect("no se pudo crear la burbuja");
+    let session: Session = if private { Session::default() } else { store::load(&paths.session) };
+    let first_win = build_win(&event_loop, &mut ctx, &opts, &settings, &proxy, private, session.bounds, session.maximized);
     trace::log("barra y burbuja creadas (WebView2 entorno listo)");
 
     let mut dl_list: Vec<Download> = store::load(&paths.downloads);
@@ -438,17 +416,15 @@ fn main() {
         d.state = "failed".into(); // quedó a medias en una ejecución anterior
     }
     let first_dl = dl_list.iter().map(|d| d.id).max().unwrap_or(0) + 1;
-    let session: Session = if private { Session::default() } else { store::load(&paths.session) };
+    let focused = first_win.window.id();
     let mut app = App {
-        tabs: Vec::new(),
-        popup_view,
-        toolbar,
+        w: first_win,
+        others: Vec::new(),
+        focused,
+        tear: None,
         ctx,
-        active: 0,
         next_id: 1,
         next_tick: Instant::now() + HOUSEKEEPING_EVERY,
-        panel: false,
-        popup: Popup { field: None, center: false, kind: None, x: 0.0, w: POPUP_W, h: 120.0, focus: false },
         pending: None,
         dismissed: HashSet::new(),
         never_save: store::load(&paths.nosave),
@@ -461,14 +437,11 @@ fn main() {
         adblock_hooked: HashSet::new(),
         spare: None,
         closed: Vec::new(),
-        reveal: None,
         antitrack: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(settings.antitrack)),
         last_fill: None,
         fields: HashMap::new(),
         bookmarks: store::load(&paths.bookmarks),
         folders: store::load(&paths.folders),
-        open_folder: None,
-        fullscreen: None,
         history: History::load(browsing.join("history.json")),
         favicons: favicons::Favicons::load(browsing.join("favicons.json")),
         downloads: dl_list,
@@ -489,22 +462,36 @@ fn main() {
         proxy,
         last_key: Instant::now(),
         quit: false,
-        maximized: false,
-        window,
     };
+    // Ventanas extra de la sesión anterior: se crean primero (quedan detrás) y cada una muestra su
+    // pestaña activa; la primera ventana se arma al final y queda enfocada.
+    for sw in session.windows.iter().filter(|sw| !sw.tabs.is_empty()) {
+        let win = build_win(&event_loop, &mut app.ctx, &app.opts, &app.settings, &app.proxy, private, sw.bounds, sw.maximized);
+        let prev = std::mem::replace(&mut app.w, win);
+        for st in &sw.tabs {
+            let id = app.alloc_id();
+            app.w.tabs.push(Tab::new(id, &st.url, &st.title, st.pinned));
+        }
+        let a = sw.active.min(app.w.tabs.len() - 1);
+        app.w.active = a;
+        app.apply_theme();
+        app.activate(a);
+        let extra = std::mem::replace(&mut app.w, prev);
+        app.others.push(extra);
+    }
     for st in &session.tabs {
         let id = app.alloc_id();
-        app.tabs.push(Tab::new(id, &st.url, &st.title, st.pinned));
+        app.w.tabs.push(Tab::new(id, &st.url, &st.title, st.pinned));
     }
     let mut first = session.active;
     for url in &open_urls {
         let id = app.alloc_id();
-        app.tabs.push(Tab::new(id, url, "", false));
-        first = app.tabs.len() - 1; // se muestra el enlace con el que se abrió
+        app.w.tabs.push(Tab::new(id, url, "", false));
+        first = app.w.tabs.len() - 1; // se muestra el enlace con el que se abrió
     }
-    if app.tabs.is_empty() {
+    if app.w.tabs.is_empty() {
         let id = app.alloc_id();
-        app.tabs.push(Tab::new(id, NEW_TAB, "", false));
+        app.w.tabs.push(Tab::new(id, NEW_TAB, "", false));
     }
     if app.settings.adblock {
         app.start_adblock();
@@ -516,7 +503,7 @@ fn main() {
         .bookmarks
         .iter()
         .map(|b| b.url.as_str())
-        .chain(app.tabs.iter().map(|t| t.url.as_str()))
+        .chain(app.all_tabs().map(|t| t.url.as_str()))
         .filter(|u| !app.favicons.has(u))
         .filter_map(favicons::key)
         .collect();
@@ -527,14 +514,15 @@ fn main() {
             let _ = p.send_event(UserEvent::BraveIcons { found, tried: missing });
         });
     }
-    let first = first.min(app.tabs.len() - 1);
-    app.active = first;
+    let first = first.min(app.w.tabs.len() - 1);
+    app.w.active = first;
     app.activate(first);
+    app.w.window.set_focus();
     app.schedule_spare(Duration::from_secs(3)); // tras el arranque, sin frenar la primera página
 
     trace::log(&format!(
         "arranque: primera vista creada. {} pestañas en sesión; bloqueador={} anti-rastreo={} gpu={} suspender a los {} min; RAM libre {} MB",
-        app.tabs.len(),
+        app.all_tabs().count(),
         app.settings.adblock,
         app.settings.antitrack,
         app.settings.gpu,
@@ -548,11 +536,11 @@ fn main() {
             if p.send_event(UserEvent::Ping(Instant::now())).is_err() { break }
         });
     }
-    event_loop.run(move |event, _, control_flow| {
+    event_loop.run(move |event, target, control_flow| {
         let mut exit = false;
         let ev_t = Instant::now();
         let ev_name = match &event {
-            Event::UserEvent(UserEvent::Ui(b)) => format!("Ui {}", trace::kind_of(b)),
+            Event::UserEvent(UserEvent::Ui { body, .. }) => format!("Ui {}", trace::kind_of(body)),
             Event::UserEvent(UserEvent::Content { .. }) => "Content".into(),
             Event::UserEvent(UserEvent::PageLoad { .. }) => "PageLoad".into(),
             Event::UserEvent(_) => "otro user".into(),
@@ -567,12 +555,28 @@ fn main() {
                 }
             }
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => app.housekeeping(),
-            Event::WindowEvent { event: WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }, .. } => {
-                app.layout()
+            Event::WindowEvent { window_id, event: WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }, .. } => {
+                if app.select_win(window_id) {
+                    app.layout();
+                }
             }
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => app.quit = true,
+            Event::WindowEvent { window_id, event: WindowEvent::Focused(true), .. } => {
+                if app.select_win(window_id) {
+                    app.focused = window_id;
+                    app.render(); // marcadores, bóveda o descargas pudieron cambiar desde otra ventana
+                }
+            }
+            Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. } => {
+                if app.select_win(window_id) {
+                    app.close_win();
+                }
+            }
             Event::UserEvent(ev) => app.handle(ev),
             _ => {}
+        }
+        // Pestaña soltada fuera de la barra: se muda a una ventana nueva (hace falta el bucle para crearla).
+        if let Some(t) = app.tear.take() {
+            app.tear_off(target, t);
         }
         if app.quit {
             app.save_session();
@@ -595,6 +599,272 @@ fn main() {
     });
 }
 
+
+/// Crea una ventana sin marco con su barra y su burbuja. `bounds`: posición y tamaño físicos (de la
+/// sesión o de dónde se soltó una pestaña); sin ellos, el tamaño de siempre donde lo ponga Windows.
+#[allow(clippy::too_many_arguments)]
+fn build_win(
+    target: &EventLoopWindowTarget<UserEvent>,
+    ctx: &mut WebContext,
+    opts: &ViewOpts,
+    settings: &Settings,
+    proxy: &EventLoopProxy<UserEvent>,
+    private: bool,
+    bounds: Option<(i32, i32, u32, u32)>,
+    maximized: bool,
+) -> Win {
+    let mut b = WindowBuilder::new()
+        .with_title(if private { "Duckint (privada)" } else { "Duckint" })
+        .with_window_icon(tao::platform::windows::IconExtWindows::from_resource(1, None).ok())
+        .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 820.0))
+        .with_min_inner_size(tao::dpi::LogicalSize::new(560.0, 380.0))
+        // Sin barra de título de Windows: la zona de pestañas hace de barra (arrastrar, doble clic, botones).
+        .with_decorations(false)
+        .with_undecorated_shadow(true);
+    if let Some((x, y, w, h)) = bounds.filter(|b| b.2 >= 200 && b.3 >= 150 && on_some_monitor(target, b.0, b.1)) {
+        b = b
+            .with_position(tao::dpi::PhysicalPosition::new(x, y))
+            .with_inner_size(tao::dpi::PhysicalSize::new(w, h));
+    }
+    let window = b.build(target).expect("no se pudo crear la ventana");
+    if maximized {
+        window.set_maximized(true);
+    }
+    window.set_theme(tao_theme(&settings.theme));
+    round_window(&window);
+    let wid = window.id();
+    let (w, _) = logical_size(&window);
+    let p = proxy.clone();
+    let toolbar = web_builder(ctx, opts)
+        .with_html(TOOLBAR_HTML)
+        // La barra y la burbuja solo muestran su propio HTML: tienen acceso total al IPC.
+        .with_navigation_handler(|url| guard::chrome_nav_ok(&url))
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        .with_bounds(rect(0.0, 0.0, w, TOOLBAR_H))
+        .with_theme(wry_theme(&settings.theme))
+        .with_devtools(cfg!(debug_assertions))
+        .with_ipc_handler(move |req| {
+            if guard::chrome_nav_ok(&req.uri().to_string()) {
+                let _ = p.send_event(UserEvent::Ui { win: wid, body: req.into_body() });
+            }
+        })
+        .build_as_child(&window)
+        .expect("no se pudo crear la barra (¿está instalado WebView2?)");
+    let p = proxy.clone();
+    let popup_view = web_builder(ctx, opts)
+        .with_html(POPUP_HTML)
+        .with_navigation_handler(|url| guard::chrome_nav_ok(&url))
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        .with_bounds(rect(0.0, POPUP_Y, POPUP_W, 120.0))
+        .with_visible(false)
+        .with_theme(wry_theme(&settings.theme))
+        .with_devtools(cfg!(debug_assertions))
+        .with_ipc_handler(move |req| {
+            if guard::chrome_nav_ok(&req.uri().to_string()) {
+                let _ = p.send_event(UserEvent::Ui { win: wid, body: req.into_body() });
+            }
+        })
+        .build_as_child(&window)
+        .expect("no se pudo crear la burbuja");
+    Win {
+        tabs: Vec::new(),
+        popup_view,
+        toolbar,
+        active: 0,
+        panel: false,
+        popup: Popup { field: None, center: false, kind: None, x: 0.0, w: POPUP_W, h: 120.0, focus: false },
+        open_folder: None,
+        fullscreen: None,
+        reveal: None,
+        maximized: false,
+        window,
+    }
+}
+
+/// ¿El punto (físico) cae en algún monitor? Una ventana guardada en un monitor que ya no está
+/// conectado se deja donde la ponga Windows.
+fn on_some_monitor(target: &EventLoopWindowTarget<UserEvent>, x: i32, y: i32) -> bool {
+    target.available_monitors().any(|m| {
+        let (p, s) = (m.position(), m.size());
+        x + 40 >= p.x && x + 40 < p.x + s.width as i32 && y + 10 >= p.y && y + 10 < p.y + s.height as i32
+    })
+}
+
+/// Posición y tamaño físicos de una ventana, para la sesión (sin maximizar: el tamaño normal no se
+/// puede leer mientras está maximizada, así que se guarda lo que haya y la marca de maximizada).
+fn win_bounds(w: &Window) -> Option<(i32, i32, u32, u32)> {
+    if w.is_minimized() {
+        return None;
+    }
+    let p = w.outer_position().ok()?;
+    let s = w.inner_size();
+    Some((p.x, p.y, s.width, s.height))
+}
+
+impl App {
+    /// Deja como ventana de trabajo (`self.w`) la de este id. Falso si ya no existe.
+    fn select_win(&mut self, id: WindowId) -> bool {
+        if self.w.window.id() == id {
+            return true;
+        }
+        let Some(i) = self.others.iter().position(|o| o.window.id() == id) else { return false };
+        std::mem::swap(&mut self.w, &mut self.others[i]);
+        true
+    }
+
+    /// Deja como ventana de trabajo la que tiene esta pestaña. Falso si la pestaña ya no existe.
+    fn select_tab_win(&mut self, tab: u64) -> bool {
+        if self.w.tabs.iter().any(|t| t.id == tab) {
+            return true;
+        }
+        let Some(i) = self.others.iter().position(|o| o.tabs.iter().any(|t| t.id == tab)) else { return false };
+        std::mem::swap(&mut self.w, &mut self.others[i]);
+        true
+    }
+
+    /// Ventana que recibe lo que no es de ninguna en particular (enlaces externos, avisos).
+    fn select_focused(&mut self) {
+        let f = self.focused;
+        if !self.select_win(f) {
+            self.focused = self.w.window.id();
+        }
+    }
+
+    /// Todas las pestañas de todas las ventanas.
+    fn all_tabs(&self) -> impl Iterator<Item = &Tab> {
+        self.w.tabs.iter().chain(self.others.iter().flat_map(|o| o.tabs.iter()))
+    }
+
+    /// Aplica `f` a cada ventana (cada una pasa por `self.w`); al final queda la que estaba.
+    fn for_each_win(&mut self, mut f: impl FnMut(&mut Self)) {
+        f(self);
+        for i in 0..self.others.len() {
+            std::mem::swap(&mut self.w, &mut self.others[i]);
+            f(self);
+            std::mem::swap(&mut self.w, &mut self.others[i]);
+        }
+    }
+
+    /// Cierra la ventana de trabajo con sus pestañas. Si era la última, se sale.
+    fn close_win(&mut self) {
+        if self.others.is_empty() {
+            self.quit = true;
+            return;
+        }
+        let ids: Vec<u64> = self.w.tabs.iter().map(|t| t.id).collect();
+        let next = self.others.pop().expect("hay otra ventana");
+        let old = std::mem::replace(&mut self.w, next);
+        trace::log(&format!("cerrar ventana con {} pestañas", old.tabs.len()));
+        drop(old); // destruye sus vistas y luego la ventana
+        for id in ids {
+            self.forget_tab(id);
+        }
+        self.focused = self.w.window.id();
+        self.w.window.set_focus();
+        self.render();
+        self.save_session();
+    }
+
+    /// Lo que se recuerda de una pestaña que ya no existe (cerrada o en una ventana cerrada).
+    fn forget_tab(&mut self, id: u64) {
+        self.adblock_hooked.remove(&id);
+        self.fields.remove(&id);
+        if self.pending.as_ref().is_some_and(|p| p.tab == id) {
+            self.pending = None;
+        }
+    }
+
+    /// Saca una pestaña de la ventana de trabajo sin destruir su vista. La ventana queda con otra
+    /// pestaña activa (o sin pestañas: quien llama decide qué hacer con ella).
+    fn detach_tab(&mut self, id: u64) -> Option<Tab> {
+        let idx = self.tab_idx(id)?;
+        let was_active = idx == self.w.active;
+        if was_active && self.w.popup.kind.is_some() {
+            self.hide_popup();
+        }
+        self.bg_run = None;
+        // Una de las dos pestañas de una recarga en curso: se resuelve antes de quitarla.
+        if let Some(r) = self.w.reveal {
+            if r.old == Some(id) {
+                self.reveal_now(r.tab);
+            } else if r.tab == id {
+                self.w.reveal = None;
+                if let Some(v) = r.old.and_then(|o| self.tab_idx(o)).and_then(|i| self.w.tabs[i].view.as_ref()) {
+                    let _ = v.set_visible(false);
+                }
+            }
+        }
+        if self.w.fullscreen == Some(id) {
+            self.w.fullscreen = None;
+            self.w.window.set_fullscreen(None);
+            let _ = self.w.toolbar.set_visible(true);
+        }
+        let tab = self.w.tabs.remove(idx);
+        if let Some(v) = &tab.view {
+            let _ = v.set_visible(false);
+        }
+        if !self.w.tabs.is_empty() {
+            if was_active {
+                let n = idx.min(self.w.tabs.len() - 1);
+                self.w.active = n;
+                self.activate(n);
+            } else {
+                if idx < self.w.active {
+                    self.w.active -= 1;
+                }
+                self.render();
+            }
+        }
+        Some(tab)
+    }
+
+    /// Pestaña soltada fuera de la barra: se muda viva (sin recargar) a una ventana nueva donde se
+    /// soltó. Si era la única de su ventana, se mueve la ventana entera.
+    fn tear_off(&mut self, target: &EventLoopWindowTarget<UserEvent>, t: Tear) {
+        if !self.select_tab_win(t.tab) {
+            return;
+        }
+        let scale = self.w.window.scale_factor();
+        // La ventana nueva queda con la pestaña bajo el cursor, como si se la tuviera tomada.
+        let (x, y) = (t.x - (120.0 * scale) as i32, t.y - (14.0 * scale) as i32);
+        if self.w.tabs.len() == 1 {
+            if self.w.window.is_maximized() {
+                self.w.window.set_maximized(false);
+            }
+            self.w.window.set_outer_position(tao::dpi::PhysicalPosition::new(x, y));
+            return;
+        }
+        let size = self.w.window.inner_size();
+        let (w, h) = if self.w.window.is_maximized() {
+            ((1280.0 * scale) as u32, (820.0 * scale) as u32)
+        } else {
+            (size.width, size.height)
+        };
+        let Some(mut tab) = self.detach_tab(t.tab) else { return };
+        self.save_session();
+        let win = build_win(target, &mut self.ctx, &self.opts, &self.settings, &self.proxy, self.private, Some((x, y, w, h)), false);
+        trace::log(&format!("pestaña id={} a ventana nueva (viva={})", tab.id, tab.view.is_some()));
+        if let Some(v) = &tab.view {
+            use tao::platform::windows::WindowExtWindows;
+            if v.reparent(win.window.hwnd() as isize).is_err() {
+                // Sin poder mudarla: se recarga en la ventana nueva desde su URL.
+                tab.url = tab.live_url();
+                tab.view = None;
+                self.adblock_hooked.remove(&tab.id);
+            }
+        }
+        let prev = std::mem::replace(&mut self.w, win);
+        self.others.push(prev);
+        self.w.tabs.push(tab);
+        self.w.active = 0;
+        self.focused = self.w.window.id();
+        self.apply_theme_win();
+        self.activate(0);
+        self.layout();
+        self.w.window.set_focus();
+    }
+}
+
 impl App {
     fn alloc_id(&mut self) -> u64 {
         self.next_id += 1;
@@ -602,19 +872,19 @@ impl App {
     }
 
     fn tab_idx(&self, id: u64) -> Option<usize> {
-        self.tabs.iter().position(|t| t.id == id)
+        self.w.tabs.iter().position(|t| t.id == id)
     }
 
     fn active_id(&self) -> u64 {
-        self.tabs.get(self.active).map(|t| t.id).unwrap_or(0)
+        self.w.tabs.get(self.w.active).map(|t| t.id).unwrap_or(0)
     }
 
     fn active_view(&self) -> Option<&WebView> {
-        self.tabs.get(self.active).and_then(|t| t.view.as_ref())
+        self.w.tabs.get(self.w.active).and_then(|t| t.view.as_ref())
     }
 
     fn current_url(&self) -> String {
-        let Some(tab) = self.tabs.get(self.active) else { return String::new() };
+        let Some(tab) = self.w.tabs.get(self.w.active) else { return String::new() };
         tab.view
             .as_ref()
             .and_then(|v| v.url().ok())
@@ -624,8 +894,8 @@ impl App {
 
     /// Zona de la página (x, y, ancho, alto en unidades lógicas).
     fn content_box(&self) -> (f64, f64, f64, f64) {
-        let (w, h) = logical_size(&self.window);
-        if self.fullscreen.is_some() {
+        let (w, h) = logical_size(&self.w.window);
+        if self.w.fullscreen.is_some() {
             return (0.0, 0.0, w, h);
         }
         (0.0, TOOLBAR_H, w, (h - TOOLBAR_H).max(0.0))
@@ -644,22 +914,22 @@ impl App {
     /// Pantalla completa pedida por la página (YouTube, reproductores…): ventana a todo el monitor,
     /// sin barra, y la página ocupando todo. Al salir (Esc o el botón del reproductor) vuelve como estaba.
     fn on_fullscreen(&mut self, tab: u64, on: bool) {
-        let active = self.tabs.get(self.active).map(|t| t.id);
+        let active = self.w.tabs.get(self.w.active).map(|t| t.id);
         if on {
             if active != Some(tab) {
                 return;
             }
             self.hide_popup();
-            self.fullscreen = Some(tab);
-            self.window.set_fullscreen(Some(tao::window::Fullscreen::Borderless(None)));
+            self.w.fullscreen = Some(tab);
+            self.w.window.set_fullscreen(Some(tao::window::Fullscreen::Borderless(None)));
         } else {
-            if self.fullscreen != Some(tab) {
+            if self.w.fullscreen != Some(tab) {
                 return;
             }
-            self.fullscreen = None;
-            self.window.set_fullscreen(None);
+            self.w.fullscreen = None;
+            self.w.window.set_fullscreen(None);
         }
-        let _ = self.toolbar.set_visible(self.fullscreen.is_none());
+        let _ = self.w.toolbar.set_visible(self.w.fullscreen.is_none());
         self.layout();
         if let Some(v) = self.active_view() {
             raise(v);
@@ -669,41 +939,41 @@ impl App {
 
     fn layout(&mut self) {
         // Se cambió o cerró la pestaña que estaba en pantalla completa: se sale.
-        if let Some(fs) = self.fullscreen {
-            if self.tabs.get(self.active).map(|t| t.id) != Some(fs) {
-                self.fullscreen = None;
-                self.window.set_fullscreen(None);
-                let _ = self.toolbar.set_visible(true);
+        if let Some(fs) = self.w.fullscreen {
+            if self.w.tabs.get(self.w.active).map(|t| t.id) != Some(fs) {
+                self.w.fullscreen = None;
+                self.w.window.set_fullscreen(None);
+                let _ = self.w.toolbar.set_visible(true);
             }
         }
         // Minimizada: la pestaña activa se oculta para que WebView2 deje de dibujar y animar
         // (Microsoft lo recomienda; minimizar no lo hace solo). Al restaurar llega otro Resized.
-        if self.window.is_minimized() {
+        if self.w.window.is_minimized() {
             if let Some(v) = self.active_view() {
                 let _ = v.set_visible(false);
             }
             return;
         }
-        let (w, h) = logical_size(&self.window);
-        let max = self.window.is_maximized();
-        if max != self.maximized {
-            self.maximized = max;
+        let (w, h) = logical_size(&self.w.window);
+        let max = self.w.window.is_maximized();
+        if max != self.w.maximized {
+            self.w.maximized = max;
             self.render(); // ícono de maximizar/restaurar
         }
-        let _ = self.toolbar.set_bounds(rect(0.0, 0.0, w, if self.panel { h } else { TOOLBAR_H }));
+        let _ = self.w.toolbar.set_bounds(rect(0.0, 0.0, w, if self.w.panel { h } else { TOOLBAR_H }));
         if let Some(v) = self.active_view() {
             self.place_page(v);
-            if self.reveal.is_none() {
-                let _ = v.set_visible(!self.panel);
+            if self.w.reveal.is_none() {
+                let _ = v.set_visible(!self.w.panel);
             }
         }
         // La página que se sostiene mientras carga otra también sigue el tamaño de la ventana.
-        if let Some(v) = self.reveal.and_then(|r| r.old).and_then(|o| self.tab_idx(o)).and_then(|i| self.tabs[i].view.as_ref()) {
+        if let Some(v) = self.w.reveal.and_then(|r| r.old).and_then(|o| self.tab_idx(o)).and_then(|i| self.w.tabs[i].view.as_ref()) {
             self.place_page(v);
         }
         // La de sugerencias y la de editar marcador siguen ancladas a su elemento; el resto, a la derecha.
-        if matches!(self.popup.kind, Some(k) if k != PopKind::Suggest && k != PopKind::Bar) && !self.popup.center {
-            self.popup.x = (w - self.popup.w - 8.0).max(0.0);
+        if matches!(self.w.popup.kind, Some(k) if k != PopKind::Suggest && k != PopKind::Bar) && !self.w.popup.center {
+            self.w.popup.x = (w - self.w.popup.w - 8.0).max(0.0);
         }
         self.place_popup();
     }
@@ -712,65 +982,65 @@ impl App {
 
     /// Muestra la burbuja: primero manda el contenido; se hace visible cuando informa su alto (pop-size).
     fn show_popup(&mut self, kind: PopKind, state: Value, focus: bool, anchor: Option<(f64, f64)>) {
-        if self.panel {
+        if self.w.panel {
             return;
         }
-        if self.popup.kind == Some(PopKind::Find) && kind != PopKind::Find {
+        if self.w.popup.kind == Some(PopKind::Find) && kind != PopKind::Find {
             self.find_clear();
         }
-        let (w, _) = logical_size(&self.window);
+        let (w, _) = logical_size(&self.w.window);
         let (x, pw) = anchor.unwrap_or(((w - POPUP_W - 8.0).max(0.0), POPUP_W));
-        self.popup.kind = Some(kind);
-        self.popup.x = x;
-        self.popup.w = pw;
+        self.w.popup.kind = Some(kind);
+        self.w.popup.x = x;
+        self.w.popup.w = pw;
         // Si pide la contraseña maestra: al centro y con el foco, lista para escribir.
         let asks_master = state["mode"] == "unlock" || (state["mode"] == "save" && state["vault"] != "unlocked");
-        self.popup.center = asks_master;
-        self.popup.field = None;
-        self.popup.focus = focus || asks_master;
+        self.w.popup.center = asks_master;
+        self.w.popup.field = None;
+        self.w.popup.focus = focus || asks_master;
         self.popup_call(&format!("pop.show({state})"));
     }
 
     fn place_popup(&self) {
-        if self.popup.kind.is_none() {
+        if self.w.popup.kind.is_none() {
             return;
         }
-        let (x, y) = if self.popup.center {
-            let (w, h) = logical_size(&self.window);
-            (((w - self.popup.w) / 2.0).max(0.0), ((h - self.popup.h) / 2.0).max(POPUP_Y))
-        } else if let Some((fx, fy, _fw, _fh)) = self.popup.field.filter(|f| f.0 - FIELD_GAP - self.popup.w >= 8.0) {
+        let (x, y) = if self.w.popup.center {
+            let (w, h) = logical_size(&self.w.window);
+            (((w - self.w.popup.w) / 2.0).max(0.0), ((h - self.w.popup.h) / 2.0).max(POPUP_Y))
+        } else if let Some((fx, fy, _fw, _fh)) = self.w.popup.field.filter(|f| f.0 - FIELD_GAP - self.w.popup.w >= 8.0) {
             // A la izquierda del campo, separada FIELD_GAP: no tapa lo que se escribe ni el botón de
             // enviar. Alineada con el borde superior del campo, siempre dentro de la ventana.
-            let (_, h) = logical_size(&self.window);
-            let y = (TOOLBAR_H + fy).clamp(TOOLBAR_H, (h - self.popup.h - 8.0).max(TOOLBAR_H));
-            (fx - FIELD_GAP - self.popup.w, y)
+            let (_, h) = logical_size(&self.w.window);
+            let y = (TOOLBAR_H + fy).clamp(TOOLBAR_H, (h - self.w.popup.h - 8.0).max(TOOLBAR_H));
+            (fx - FIELD_GAP - self.w.popup.w, y)
         } else {
             // Sin espacio a la izquierda: como burbuja del navegador, arriba a la derecha.
             // Editar marcador: justo bajo la barra de marcadores, debajo del marcador.
-            (self.popup.x, if self.popup.kind == Some(PopKind::Bar) { TOOLBAR_H + 2.0 } else { POPUP_Y })
+            (self.w.popup.x, if self.w.popup.kind == Some(PopKind::Bar) { TOOLBAR_H + 2.0 } else { POPUP_Y })
         };
-        let _ = self.popup_view.set_bounds(rect(x, y, self.popup.w, self.popup.h));
-        let s = self.window.scale_factor();
-        round_view(&self.popup_view, self.popup.w * s, self.popup.h * s, 10.0 * s);
+        let _ = self.w.popup_view.set_bounds(rect(x, y, self.w.popup.w, self.w.popup.h));
+        let s = self.w.window.scale_factor();
+        round_view(&self.w.popup_view, self.w.popup.w * s, self.w.popup.h * s, 10.0 * s);
     }
 
     fn popup_sized(&mut self, h: f64) {
-        if self.popup.kind.is_none() || self.panel {
+        if self.w.popup.kind.is_none() || self.w.panel {
             return;
         }
-        self.popup.h = h.clamp(30.0, 560.0);
+        self.w.popup.h = h.clamp(30.0, 560.0);
         self.place_popup();
-        let _ = self.popup_view.set_visible(true);
-        raise(&self.popup_view); // las pestañas nuevas quedan encima; la burbuja vuelve al frente
-        if self.popup.focus {
-            let _ = self.popup_view.focus();
+        let _ = self.w.popup_view.set_visible(true);
+        raise(&self.w.popup_view); // las pestañas nuevas quedan encima; la burbuja vuelve al frente
+        if self.w.popup.focus {
+            let _ = self.w.popup_view.focus();
             self.popup_call("pop.focusInput()"); // el foco nativo llega después del focus() de la página
         }
     }
 
     fn hide_popup(&mut self) {
-        if let Some(kind) = self.popup.kind.take() {
-            let _ = self.popup_view.set_visible(false);
+        if let Some(kind) = self.w.popup.kind.take() {
+            let _ = self.w.popup_view.set_visible(false);
             if kind == PopKind::Find {
                 self.find_clear(); // quita los resaltados de la página
             }
@@ -779,18 +1049,18 @@ impl App {
 
     /// Burbuja bajo la barra de marcadores, alineada con el elemento en `x` y siempre dentro de la ventana.
     fn bar_popup(&mut self, state: Value, x: f64) {
-        let (w, _) = logical_size(&self.window);
+        let (w, _) = logical_size(&self.w.window);
         let x = x.clamp(8.0, (w - BM_POPUP_W - 8.0).max(8.0));
-        self.open_folder = None;
+        self.w.open_folder = None;
         self.show_popup(PopKind::Bar, state, true, Some((x, BM_POPUP_W)));
     }
 
     fn toggle_downloads(&mut self) {
-        if self.popup.kind == Some(PopKind::Downloads) {
+        if self.w.popup.kind == Some(PopKind::Downloads) {
             self.hide_popup();
             return;
         }
-        let (w, _) = logical_size(&self.window);
+        let (w, _) = logical_size(&self.w.window);
         let state = self.downloads_state();
         self.show_popup(PopKind::Downloads, state, false, Some(((w - DL_POPUP_W - 8.0).max(0.0), DL_POPUP_W)));
     }
@@ -804,7 +1074,7 @@ impl App {
     }
 
     fn popup_call(&self, js: &str) {
-        let _ = self.popup_view.evaluate_script(&format!("window.pop && {js}"));
+        let _ = self.w.popup_view.evaluate_script(&format!("window.pop && {js}"));
     }
 
     fn pop_result(&self, r: &Result<(), String>) {
@@ -825,7 +1095,7 @@ impl App {
         let is_fill = state["mode"] == "fill";
         self.show_popup(PopKind::Fill, state, focus, None);
         if is_fill {
-            self.popup.field = self.fields.get(&self.active_id()).copied();
+            self.w.popup.field = self.fields.get(&self.active_id()).copied();
         }
     }
 
@@ -909,11 +1179,11 @@ impl App {
                 if features.size.is_some() {
                     NewWindowResponse::Allow
                 } else {
-                    let _ = p4.send_event(UserEvent::OpenTab(url));
+                    let _ = p4.send_event(UserEvent::OpenTab { tab: id, url });
                     NewWindowResponse::Deny
                 }
             })
-            .build_as_child(&self.window)
+            .build_as_child(&self.w.window)
             .ok()?;
         downloads::hook(&view.webview(), &self.dl_hook, self.proxy.clone(), id, |tab, e| UserEvent::Dl(tab, e));
         favicons::hook(&view.webview(), self.proxy.clone(), id, |tab, url, png| UserEvent::Favicon { tab, url, png });
@@ -936,8 +1206,8 @@ impl App {
     /// Aplica el zoom guardado para el sitio de la pestaña (si cambió de sitio o se recreó la vista).
     /// Un cambio hecho por código no dispara ZoomFactorChanged: el estado se actualiza aquí.
     fn apply_site_zoom(&mut self, i: usize) {
-        let want = favicons::key(&self.tabs[i].live_url()).and_then(|h| self.zooms.get(&h).copied()).unwrap_or(1.0);
-        let t = &mut self.tabs[i];
+        let want = favicons::key(&self.w.tabs[i].live_url()).and_then(|h| self.zooms.get(&h).copied()).unwrap_or(1.0);
+        let t = &mut self.w.tabs[i];
         if (t.zoom - want).abs() > 0.001 {
             if let Some(v) = &t.view {
                 if v.zoom(want).is_ok() {
@@ -950,7 +1220,7 @@ impl App {
     /// El usuario cambió el zoom (Ctrl+rueda, Ctrl+±, Ctrl+0 o el botón): se recuerda para el sitio.
     fn on_zoom(&mut self, tab: u64, factor: f64) {
         let Some(i) = self.tab_idx(tab) else { return };
-        let t = &mut self.tabs[i];
+        let t = &mut self.w.tabs[i];
         t.zoom = factor;
         if let Some(host) = favicons::key(&t.live_url()) {
             if (factor - 1.0).abs() < 0.001 {
@@ -960,13 +1230,13 @@ impl App {
             }
             store::save(&self.paths.zoom, &self.zooms);
         }
-        if i == self.active {
+        if i == self.w.active {
             self.render();
         }
     }
 
     fn zoom_active(&mut self, dir: i64) {
-        let Some(t) = self.tabs.get(self.active) else { return };
+        let Some(t) = self.w.tabs.get(self.w.active) else { return };
         let (id, z) = (t.id, zoom_step(t.zoom, dir));
         if t.view.as_ref().is_some_and(|v| v.zoom(z).is_ok()) {
             self.on_zoom(id, z);
@@ -976,13 +1246,13 @@ impl App {
     // ---------- buscar en la página ----------
 
     fn find_open(&mut self) {
-        let Some(tab) = self.tabs.get(self.active) else { return };
+        let Some(tab) = self.w.tabs.get(self.w.active) else { return };
         if tab.view.is_none() || tab.url == NEW_TAB {
             return;
         }
-        if self.popup.kind == Some(PopKind::Find) {
+        if self.w.popup.kind == Some(PopKind::Find) {
             self.popup_call("pop.focusInput()");
-            let _ = self.popup_view.focus();
+            let _ = self.w.popup_view.focus();
             return;
         }
         let state = json!({ "mode": "find", "q": self.find_q });
@@ -1001,7 +1271,7 @@ impl App {
             Some((o, n)) if o == opener => n,
             _ => 0,
         };
-        let pos = (self.active + 1 + n).min(self.tabs.len());
+        let pos = (self.w.active + 1 + n).min(self.w.tabs.len());
         let id = self.alloc_id();
         let mut tab = Tab::new(id, url, "", false);
         tab.loading = true;
@@ -1009,11 +1279,11 @@ impl App {
         if let Some(v) = &tab.view {
             let _ = v.set_memory_usage_level(MemoryUsageLevel::Low);
         }
-        self.tabs.insert(pos, tab); // pos > active: el índice activo no cambia
+        self.w.tabs.insert(pos, tab); // pos > active: el índice activo no cambia
         self.apply_site_zoom(pos);
         self.bg_run = Some((opener, n + 1));
-        if self.popup.kind.is_some() {
-            raise(&self.popup_view);
+        if self.w.popup.kind.is_some() {
+            raise(&self.w.popup_view);
         }
         self.render();
         self.save_session();
@@ -1021,10 +1291,10 @@ impl App {
 
     /// Enlaces que llegan de otra ejecución (Duckint como navegador predeterminado).
     fn on_external(&mut self, urls: Vec<String>) {
-        if self.window.is_minimized() {
-            self.window.set_minimized(false);
+        if self.w.window.is_minimized() {
+            self.w.window.set_minimized(false);
         }
-        self.window.set_focus();
+        self.w.window.set_focus();
         // Llegan de otros programas: solo http(s), como las pestañas pedidas por páginas.
         for u in urls.into_iter().filter(|u| guard::web_url(u)) {
             self.new_tab(&u);
@@ -1044,7 +1314,7 @@ impl App {
             });
         }
         // Las pestañas ya abiertas también se filtran (las nuevas se enganchan al crearse).
-        for i in 0..self.tabs.len() {
+        for i in 0..self.w.tabs.len() {
             self.hook_adblock(i);
         }
     }
@@ -1057,7 +1327,7 @@ impl App {
     }
 
     fn hook_adblock(&mut self, i: usize) {
-        let t = &self.tabs[i];
+        let t = &self.w.tabs[i];
         if !self.settings.adblock || self.adblock_hooked.contains(&t.id) {
             return;
         }
@@ -1074,48 +1344,48 @@ impl App {
     }
 
     fn activate(&mut self, idx: usize) {
-        if idx >= self.tabs.len() {
+        if idx >= self.w.tabs.len() {
             return;
         }
-        trace::log(&format!("ACTIVAR pestaña id={} suspendida={} {}", self.tabs[idx].id, self.tabs[idx].view.is_none(), self.tabs[idx].url));
+        trace::log(&format!("ACTIVAR pestaña id={} suspendida={} {}", self.w.tabs[idx].id, self.w.tabs[idx].view.is_none(), self.w.tabs[idx].url));
         // La vista anterior se oculta DESPUÉS de mostrar la nueva: si no, por un instante
         // se ve el fondo de la ventana (destello).
-        let prev = (idx != self.active).then_some(self.active);
+        let prev = (idx != self.w.active).then_some(self.w.active);
         if prev.is_some() {
             self.bg_run = None;
-            if self.popup.kind != Some(PopKind::Download) {
+            if self.w.popup.kind != Some(PopKind::Download) {
                 self.hide_popup();
             }
         }
-        let new_id = self.tabs[idx].id;
-        let prev_id = prev.and_then(|p| self.tabs.get(p)).map(|t| t.id);
+        let new_id = self.w.tabs[idx].id;
+        let prev_id = prev.and_then(|p| self.w.tabs.get(p)).map(|t| t.id);
         // Lo que está en pantalla ahora: la página que se sostenía mientras cargaba otra, o la activa anterior.
-        let pending = self.reveal.take();
+        let pending = self.w.reveal.take();
         let on_screen = pending.and_then(|r| r.old).or(prev_id).filter(|&id| id != new_id);
-        self.active = idx;
-        let rebuilt = self.tabs[idx].view.is_none();
+        self.w.active = idx;
+        let rebuilt = self.w.tabs[idx].view.is_none();
         if rebuilt {
-            let url = self.tabs[idx].url.clone();
+            let url = self.w.tabs[idx].url.clone();
             let view = self.build_view(new_id, &url);
-            self.tabs[idx].view = view;
-            self.tabs[idx].zoom = 1.0;
+            self.w.tabs[idx].view = view;
+            self.w.tabs[idx].zoom = 1.0;
             self.apply_site_zoom(idx);
         }
-        if let Some(v) = &self.tabs[idx].view {
+        if let Some(v) = &self.w.tabs[idx].view {
             self.place_page(v);
         }
         // Pestaña que se recarga (estaba destruida): la página anterior sigue a la vista hasta que la
         // nueva tenga contenido (reveal_now), en vez de mostrar una vista vacía mientras responde el servidor.
         let hold = rebuilt
-            && !self.panel
-            && on_screen.is_some_and(|id| self.tab_idx(id).is_some_and(|i| self.tabs[i].view.is_some()));
-        let tab = &mut self.tabs[idx];
+            && !self.w.panel
+            && on_screen.is_some_and(|id| self.tab_idx(id).is_some_and(|i| self.w.tabs[i].view.is_some()));
+        let tab = &mut self.w.tabs[idx];
         tab.last_active = Instant::now();
         if let Some(v) = &tab.view {
             let _ = v.set_memory_usage_level(MemoryUsageLevel::Normal);
             if !hold {
-                let _ = v.set_visible(!self.panel);
-                if !self.panel {
+                let _ = v.set_visible(!self.w.panel);
+                if !self.w.panel {
                     let _ = v.focus();
                 }
             }
@@ -1124,7 +1394,7 @@ impl App {
             if id == new_id || (hold && Some(id) == on_screen) {
                 continue;
             }
-            if let Some(old) = self.tab_idx(id).map(|i| &mut self.tabs[i]) {
+            if let Some(old) = self.tab_idx(id).map(|i| &mut self.w.tabs[i]) {
                 if Some(id) == prev_id {
                     old.last_active = Instant::now();
                 }
@@ -1135,16 +1405,16 @@ impl App {
             }
         }
         if hold {
-            self.reveal = Some(Reveal { tab: new_id, old: on_screen });
-            self.tabs[idx].loading = true;
+            self.w.reveal = Some(Reveal { tab: new_id, old: on_screen });
+            self.w.tabs[idx].loading = true;
             let p = self.proxy.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(REVEAL_TIMEOUT);
                 let _ = p.send_event(UserEvent::Reveal(new_id));
             });
         }
-        if self.popup.kind.is_some() {
-            raise(&self.popup_view);
+        if self.w.popup.kind.is_some() {
+            raise(&self.w.popup_view);
         }
         self.update_title();
         self.render();
@@ -1154,41 +1424,44 @@ impl App {
     /// La pestaña que se recargaba ya tiene contenido (o se acabó la espera): se muestra y se oculta
     /// la página que se había dejado a la vista.
     fn reveal_now(&mut self, tab: u64) {
-        let Some(r) = self.reveal.filter(|r| r.tab == tab) else { return };
-        self.reveal = None;
+        let Some(r) = self.w.reveal.filter(|r| r.tab == tab) else { return };
+        self.w.reveal = None;
         trace::log(&format!("mostrar pestaña recargada id={tab}"));
         if self.active_id() == tab {
             if let Some(v) = self.active_view() {
-                let _ = v.set_visible(!self.panel);
-                if !self.panel {
+                let _ = v.set_visible(!self.w.panel);
+                if !self.w.panel {
                     let _ = v.focus();
                 }
             }
         }
         if let Some(i) = r.old.filter(|&o| o != tab).and_then(|o| self.tab_idx(o)) {
-            if let Some(v) = &self.tabs[i].view {
+            if let Some(v) = &self.w.tabs[i].view {
                 let _ = v.set_visible(false);
-                background_memory(v, self.tabs[i].in_call);
+                background_memory(v, self.w.tabs[i].in_call);
             }
         }
-        if self.popup.kind.is_some() {
-            raise(&self.popup_view);
+        if self.w.popup.kind.is_some() {
+            raise(&self.w.popup_view);
         }
     }
 
     fn new_tab(&mut self, url: &str) {
-        let pos = (self.active + 1).min(self.tabs.len());
+        let pos = (self.w.active + 1).min(self.w.tabs.len());
         // Pestaña nueva en blanco: se usa la vista que ya está creada de antemano (aparece al
         // instante, sin crear un WebView en ese momento) y se prepara otra en segundo plano.
         let tab = match self.spare.take().filter(|_| url == NEW_TAB) {
             Some((id, view)) => {
+                // Se armó dentro de la ventana que estaba enfocada entonces: se trae a esta.
+                use tao::platform::windows::WindowExtWindows;
+                let _ = view.reparent(self.w.window.hwnd() as isize);
                 let mut t = Tab::new(id, url, "", false);
                 t.view = Some(view);
                 t
             }
             None => Tab::new(self.alloc_id(), url, "", false),
         };
-        self.tabs.insert(pos, tab); // pos > active: el índice activo no se desplaza
+        self.w.tabs.insert(pos, tab); // pos > active: el índice activo no se desplaza
         self.activate(pos);
         if url == NEW_TAB {
             self.focus_address();
@@ -1225,23 +1498,23 @@ impl App {
 
     fn close_tab(&mut self, id: u64) {
         let Some(idx) = self.tab_idx(id) else { return };
-        let was_active = idx == self.active;
-        if was_active && self.popup.kind == Some(PopKind::Find) {
+        let was_active = idx == self.w.active;
+        if was_active && self.w.popup.kind == Some(PopKind::Find) {
             self.hide_popup();
         }
         self.bg_run = None;
         // Se cierra una de las dos pestañas de una recarga en curso: se resuelve antes de quitarla.
-        if let Some(r) = self.reveal {
+        if let Some(r) = self.w.reveal {
             if r.old == Some(id) {
                 self.reveal_now(r.tab);
             } else if r.tab == id {
-                self.reveal = None;
-                if let Some(v) = r.old.and_then(|o| self.tab_idx(o)).and_then(|i| self.tabs[i].view.as_ref()) {
+                self.w.reveal = None;
+                if let Some(v) = r.old.and_then(|o| self.tab_idx(o)).and_then(|i| self.w.tabs[i].view.as_ref()) {
                     let _ = v.set_visible(false);
                 }
             }
         }
-        let t = &self.tabs[idx];
+        let t = &self.w.tabs[idx];
         let url = t.live_url();
         if url != NEW_TAB && !url.is_empty() {
             if self.closed.len() >= MAX_CLOSED {
@@ -1249,25 +1522,31 @@ impl App {
             }
             self.closed.push(ClosedTab { url, title: t.title.clone(), pinned: t.pinned, index: idx });
         }
-        self.tabs.remove(idx); // destruye su WebView y libera su memoria
+        self.w.tabs.remove(idx); // destruye su WebView y libera su memoria
         if self.pending.as_ref().is_some_and(|p| p.tab == id) {
             self.pending = None;
-            if self.popup.kind == Some(PopKind::Save) {
+            if self.w.popup.kind == Some(PopKind::Save) {
                 self.hide_popup();
             }
         }
-        if self.tabs.is_empty() {
-            self.active = 0;
+        self.forget_tab(id);
+        if self.w.tabs.is_empty() {
+            // Última pestaña de una ventana entre varias: se cierra la ventana (como en Chrome).
+            if !self.others.is_empty() {
+                self.close_win();
+                return;
+            }
+            self.w.active = 0;
             self.new_tab(NEW_TAB);
             return;
         }
         if was_active {
-            let n = idx.min(self.tabs.len() - 1);
-            self.active = n;
+            let n = idx.min(self.w.tabs.len() - 1);
+            self.w.active = n;
             self.activate(n);
         } else {
-            if idx < self.active {
-                self.active -= 1;
+            if idx < self.w.active {
+                self.w.active -= 1;
             }
             self.render();
             self.save_session();
@@ -1278,15 +1557,15 @@ impl App {
     fn reopen_closed(&mut self) {
         let Some(c) = self.closed.pop() else { return };
         // Si solo queda la pestaña en blanco que apareció al cerrar la última, se reemplaza.
-        let lone_blank = self.tabs.len() == 1 && self.tabs[0].url == NEW_TAB && self.tabs[0].live_url() == NEW_TAB;
+        let lone_blank = self.w.tabs.len() == 1 && self.w.tabs[0].url == NEW_TAB && self.w.tabs[0].live_url() == NEW_TAB;
         let id = self.alloc_id();
-        let pos = c.index.min(self.tabs.len());
-        if pos <= self.active && !self.tabs.is_empty() {
-            self.active += 1; // la pestaña activa se desplaza una posición
+        let pos = c.index.min(self.w.tabs.len());
+        if pos <= self.w.active && !self.w.tabs.is_empty() {
+            self.w.active += 1; // la pestaña activa se desplaza una posición
         }
-        self.tabs.insert(pos, Tab::new(id, &c.url, &c.title, c.pinned));
+        self.w.tabs.insert(pos, Tab::new(id, &c.url, &c.title, c.pinned));
         if lone_blank {
-            let blank = self.tabs[if pos == 0 { 1 } else { 0 }].id;
+            let blank = self.w.tabs[if pos == 0 { 1 } else { 0 }].id;
             self.close_tab(blank);
         }
         if let Some(i) = self.tab_idx(id) {
@@ -1296,12 +1575,12 @@ impl App {
 
     fn navigate(&mut self, input: &str) {
         let url = normalize(input, self.settings.search_template());
-        if self.popup.kind == Some(PopKind::Suggest) {
+        if self.w.popup.kind == Some(PopKind::Suggest) {
             self.hide_popup();
         }
-        let idx = self.active;
-        self.tabs[idx].url = url.clone();
-        match &self.tabs[idx].view {
+        let idx = self.w.active;
+        self.w.tabs[idx].url = url.clone();
+        match &self.w.tabs[idx].view {
             Some(v) => {
                 let _ = v.load_url(&url);
                 let _ = v.focus();
@@ -1311,7 +1590,7 @@ impl App {
     }
 
     fn focus_address(&self) {
-        let _ = self.toolbar.focus();
+        let _ = self.w.toolbar.focus();
         self.ui_call("ui.focusAddress()");
     }
 
@@ -1324,8 +1603,35 @@ impl App {
     // ---------- eventos ----------
 
     fn handle(&mut self, ev: UserEvent) {
+        // Primero la ventana del evento: la de la barra que habló, la de la pestaña, o la enfocada.
+        let found = match &ev {
+            UserEvent::Ui { win, .. } => self.select_win(*win),
+            UserEvent::Content { tab, .. }
+            | UserEvent::PageLoad { tab, .. }
+            | UserEvent::Title { tab, .. }
+            | UserEvent::NavStart { tab }
+            | UserEvent::CleanNav { tab, .. }
+            | UserEvent::Zoom { tab, .. }
+            | UserEvent::FullScreen { tab, .. }
+            | UserEvent::Favicon { tab, .. }
+            | UserEvent::Reveal(tab) => self.select_tab_win(*tab),
+            // Una descarga o un enlace pueden seguir aunque se haya cerrado su pestaña.
+            UserEvent::Dl(tab, _) | UserEvent::OpenTab { tab, .. } => {
+                if !self.select_tab_win(*tab) {
+                    self.select_focused();
+                }
+                true
+            }
+            _ => {
+                self.select_focused();
+                true
+            }
+        };
+        if !found {
+            return;
+        }
         match ev {
-            UserEvent::Ui(body) => {
+            UserEvent::Ui { body, .. } => {
                 let k = trace::kind_of(&body);
                 // Teclas y sugerencias llegan por cada tecla: no aportan y llenarían el archivo.
                 if !matches!(k, "suggest" | "pop-size" | "key-activity") {
@@ -1352,9 +1658,9 @@ impl App {
                     self.reveal_now(tab);
                 }
                 let Some(i) = self.tab_idx(tab) else { return };
-                self.tabs[i].url = url.clone();
+                self.w.tabs[i].url = url.clone();
                 self.apply_site_zoom(i); // zoom por sitio (Ctrl+± se recuerda para cada host)
-                let t = &mut self.tabs[i];
+                let t = &mut self.w.tabs[i];
                 t.loading = !finished;
                 if !finished {
                     t.in_call = false; // documento nuevo: la llamada anterior terminó
@@ -1370,18 +1676,18 @@ impl App {
                     let title = t.title.clone();
                     self.record_visit(&url, &title);
                     self.save_session();
-                } else if i == self.active && matches!(self.popup.kind, Some(PopKind::Fill | PopKind::Suggest | PopKind::Find)) {
+                } else if i == self.w.active && matches!(self.w.popup.kind, Some(PopKind::Fill | PopKind::Suggest | PopKind::Find)) {
                     self.hide_popup(); // la burbuja era para la página anterior
                 }
                 self.render();
             }
             UserEvent::Title { tab, title } => {
                 let Some(i) = self.tab_idx(tab) else { return };
-                self.tabs[i].title = title.clone();
-                let url = self.tabs[i].url.clone();
+                self.w.tabs[i].title = title.clone();
+                let url = self.w.tabs[i].url.clone();
                 self.history.set_title(&url, &title);
                 self.fix_bookmark_title(&url, &title);
-                if i == self.active {
+                if i == self.w.active {
                     self.update_title();
                 }
                 self.render();
@@ -1392,19 +1698,19 @@ impl App {
             UserEvent::Reveal(tab) => self.reveal_now(tab),
             UserEvent::NavStart { tab } => {
                 if let Some(i) = self.tab_idx(tab) {
-                    if !self.tabs[i].loading {
-                        self.tabs[i].loading = true;
+                    if !self.w.tabs[i].loading {
+                        self.w.tabs[i].loading = true;
                         self.render();
                     }
                 }
             }
             UserEvent::CleanNav { tab, url } => {
                 trace::log(&format!("navegación CANCELADA y relanzada sin parámetros de rastreo id={tab} {url}"));
-                if let Some(v) = self.tab_idx(tab).and_then(|i| self.tabs[i].view.as_ref()) {
+                if let Some(v) = self.tab_idx(tab).and_then(|i| self.w.tabs[i].view.as_ref()) {
                     let _ = v.load_url(&url);
                 }
             }
-            UserEvent::OpenTab(url) => {
+            UserEvent::OpenTab { url, .. } => {
                 if guard::web_url(&url) {
                     self.new_tab(&url);
                 }
@@ -1416,7 +1722,7 @@ impl App {
                 Ok(()) => self.build_adblock(),
                 Err(e) if self.adblock.borrow().is_none() => {
                     // Sin listas anteriores no hay bloqueo: se avisa. Con listas viejas se sigue con esas.
-                    if !self.panel && self.popup.kind.is_none() {
+                    if !self.w.panel && self.w.popup.kind.is_none() {
                         self.show_popup(PopKind::Download, json!({ "mode": "info", "text": e, "error": true }), false, None);
                     }
                 }
@@ -1443,7 +1749,7 @@ impl App {
             }
             UserEvent::Favicon { tab, url, png } => {
                 // Solo si la pestaña sigue en ese sitio (pudo navegar mientras se leía el ícono).
-                let same = self.tab_idx(tab).is_some_and(|i| favicons::key(&self.tabs[i].live_url()) == favicons::key(&url));
+                let same = self.tab_idx(tab).is_some_and(|i| favicons::key(&self.w.tabs[i].live_url()) == favicons::key(&url));
                 if same && self.favicons.set(&url, &png) {
                     self.render();
                 }
@@ -1464,7 +1770,7 @@ impl App {
             DlEvent::Ask { id } => {
                 // "Guardar como" en la última carpeta usada; cancelar el diálogo cancela la descarga.
                 use tao::platform::windows::WindowExtWindows;
-                let owner = windows::Win32::Foundation::HWND(self.window.hwnd() as _);
+                let owner = windows::Win32::Foundation::HWND(self.w.window.hwnd() as _);
                 let dir = downloads::resolve(&self.dl_hook, id, owner, self.proxy.clone(), tab, |tab, e| UserEvent::Dl(tab, e));
                 if let Some(dir) = dir {
                     if !self.private {
@@ -1483,7 +1789,7 @@ impl App {
                     0,
                     Download { id, url, path, name: name.clone(), received: 0, total, state: "progress".into(), started: history::now() },
                 );
-                if !matches!(self.popup.kind, Some(PopKind::Fill | PopKind::Save)) {
+                if !matches!(self.w.popup.kind, Some(PopKind::Fill | PopKind::Save)) {
                     self.show_popup(PopKind::Download, json!({ "mode": "download", "name": name }), false, None);
                 }
                 self.render();
@@ -1541,12 +1847,12 @@ impl App {
                 if v["click"].as_bool() != Some(true) || !is_active || !self.vault.exists() {
                     return;
                 }
-                if matches!(self.popup.kind, Some(PopKind::Fill)) {
-                    self.popup.field = self.fields.get(&tab).copied();
+                if matches!(self.w.popup.kind, Some(PopKind::Fill)) {
+                    self.w.popup.field = self.fields.get(&tab).copied();
                     self.place_popup();
                     return;
                 }
-                if self.popup.kind.is_some() {
+                if self.w.popup.kind.is_some() {
                     return;
                 }
                 if !self.vault.is_unlocked() {
@@ -1555,7 +1861,7 @@ impl App {
                     if !self.dismissed.contains(&origin) {
                         let state = json!({ "mode": "locked", "origin": origin });
                         self.show_popup(PopKind::Fill, state, false, None);
-                        self.popup.field = self.fields.get(&tab).copied();
+                        self.w.popup.field = self.fields.get(&tab).copied();
                     }
                 } else if !self.creds_for(&origin).is_empty() {
                     self.login_popup(false);
@@ -1563,21 +1869,21 @@ impl App {
             }
             "state" => {
                 if let Some(i) = self.tab_idx(tab) {
-                    self.tabs[i].scroll_y = v["y"].as_f64().unwrap_or(0.0).max(0.0);
-                    self.tabs[i].media_t = v["media"].as_f64().unwrap_or(0.0).max(0.0);
+                    self.w.tabs[i].scroll_y = v["y"].as_f64().unwrap_or(0.0).max(0.0);
+                    self.w.tabs[i].media_t = v["media"].as_f64().unwrap_or(0.0).max(0.0);
                 }
             }
             "in-call" => {
                 if let Some(i) = self.tab_idx(tab) {
-                    self.tabs[i].in_call = v["on"].as_bool() == Some(true);
+                    self.w.tabs[i].in_call = v["on"].as_bool() == Some(true);
                 }
             }
             "url-changed" => {
                 // Navegación interna (pushState): YouTube, Gmail, Jira… cambian de página sin recargar.
                 let Some(i) = self.tab_idx(tab) else { return };
-                if self.tabs[i].url != src && (src.starts_with("http://") || src.starts_with("https://")) {
+                if self.w.tabs[i].url != src && (src.starts_with("http://") || src.starts_with("https://")) {
                     let title = take_str(&mut v, "title");
-                    self.tabs[i].url = src.clone();
+                    self.w.tabs[i].url = src.clone();
                     self.record_visit(&src, &title);
                     self.save_session();
                     if is_active {
@@ -1586,7 +1892,7 @@ impl App {
                 }
             }
             "page-click" => {
-                if is_active && matches!(self.popup.kind, Some(PopKind::Suggest | PopKind::Menu | PopKind::Downloads | PopKind::Bar)) {
+                if is_active && matches!(self.w.popup.kind, Some(PopKind::Suggest | PopKind::Menu | PopKind::Downloads | PopKind::Bar)) {
                     self.hide_popup();
                 }
             }
@@ -1625,7 +1931,7 @@ impl App {
                 }
             }
             "find-result" => {
-                if is_active && self.popup.kind == Some(PopKind::Find) {
+                if is_active && self.w.popup.kind == Some(PopKind::Find) {
                     let (i, n) = (v["i"].as_u64().unwrap_or(0), v["n"].as_u64().unwrap_or(0));
                     self.popup_call(&format!("pop.findCount({i}, {n})"));
                 }
@@ -1684,7 +1990,7 @@ impl App {
                 Some(view) => {
                     let _ = view.reload();
                 }
-                None => self.activate(self.active),
+                None => self.activate(self.w.active),
             },
             "new-tab" => self.new_tab(NEW_TAB),
             "reopen-tab" => self.reopen_closed(),
@@ -1694,14 +2000,21 @@ impl App {
                     self.activate(i);
                 }
             }
+            // Pestaña soltada fuera de la barra: a una ventana nueva en ese punto (al terminar el evento).
+            "tear-tab" => {
+                if self.tab_idx(id).is_some() {
+                    let n = |k: &str| v[k].as_f64().unwrap_or(0.0).round() as i32;
+                    self.tear = Some(Tear { tab: id, x: n("x"), y: n("y") });
+                }
+            }
             "move-tab" => {
                 if let Some(from) = self.tab_idx(id) {
-                    let to = (v["to"].as_u64().unwrap_or(0) as usize).min(self.tabs.len() - 1);
+                    let to = (v["to"].as_u64().unwrap_or(0) as usize).min(self.w.tabs.len() - 1);
                     if from != to {
                         let active_id = self.active_id();
-                        let tab = self.tabs.remove(from);
-                        self.tabs.insert(to, tab);
-                        self.active = self.tab_idx(active_id).unwrap_or(0);
+                        let tab = self.w.tabs.remove(from);
+                        self.w.tabs.insert(to, tab);
+                        self.w.active = self.tab_idx(active_id).unwrap_or(0);
                         self.save_session();
                     }
                     self.render();
@@ -1709,7 +2022,7 @@ impl App {
             }
             "pin-tab" => {
                 if let Some(i) = self.tab_idx(id) {
-                    self.tabs[i].pinned = !self.tabs[i].pinned;
+                    self.w.tabs[i].pinned = !self.w.tabs[i].pinned;
                     self.render();
                     self.save_session();
                 }
@@ -1720,12 +2033,12 @@ impl App {
                 }
             }
             "panel" => {
-                self.panel = v["open"].as_bool().unwrap_or(false);
-                if self.panel {
+                self.w.panel = v["open"].as_bool().unwrap_or(false);
+                if self.w.panel {
                     self.hide_popup();
                 }
                 self.layout();
-                if !self.panel {
+                if !self.w.panel {
                     if let Some(view) = self.active_view() {
                         let _ = view.focus();
                     }
@@ -1739,12 +2052,12 @@ impl App {
                 self.suggest(&q, x, w);
             }
             "suggest-sel" => {
-                if self.popup.kind == Some(PopKind::Suggest) {
+                if self.w.popup.kind == Some(PopKind::Suggest) {
                     self.popup_call(&format!("pop.select({})", v["sel"].as_i64().unwrap_or(0)));
                 }
             }
             "suggest-hide" => {
-                if self.popup.kind == Some(PopKind::Suggest) {
+                if self.w.popup.kind == Some(PopKind::Suggest) {
                     self.hide_popup();
                 }
             }
@@ -1752,7 +2065,7 @@ impl App {
             // --- burbuja ---
             "pop-size" => self.popup_sized(v["h"].as_f64().unwrap_or(120.0)),
             "pop-close" => {
-                if self.popup.kind == Some(PopKind::Save) {
+                if self.w.popup.kind == Some(PopKind::Save) {
                     if let Some(p) = self.pending.take() {
                         self.dismissed.insert(p.origin.clone());
                     }
@@ -1763,22 +2076,22 @@ impl App {
                 }
             }
             "menu-toggle" => {
-                if self.popup.kind == Some(PopKind::Menu) {
+                if self.w.popup.kind == Some(PopKind::Menu) {
                     self.hide_popup();
                 } else {
-                    let (w, _) = logical_size(&self.window);
+                    let (w, _) = logical_size(&self.w.window);
                     let state = json!({ "mode": "menu", "vault": self.vault_state() });
                     self.show_popup(PopKind::Menu, state, false, Some(((w - 248.0).max(0.0), 240.0)));
                 }
             }
             "toolbar-click" => {
-                if matches!(self.popup.kind, Some(PopKind::Menu | PopKind::Downloads | PopKind::Bar)) {
+                if matches!(self.w.popup.kind, Some(PopKind::Menu | PopKind::Downloads | PopKind::Bar)) {
                     self.hide_popup();
                 }
             }
             "vault-ask" => self.login_popup(true),
             "key-click" => {
-                if self.popup.kind == Some(PopKind::Fill) {
+                if self.w.popup.kind == Some(PopKind::Fill) {
                     self.hide_popup();
                 } else {
                     self.login_popup(true);
@@ -1814,7 +2127,7 @@ impl App {
             }
             "vault-lock" => {
                 self.vault.lock();
-                if self.popup.kind == Some(PopKind::Menu) {
+                if self.w.popup.kind == Some(PopKind::Menu) {
                     self.hide_popup();
                 }
                 self.render();
@@ -1916,7 +2229,7 @@ impl App {
                     }
                     store::save(&self.paths.bookmarks, &self.bookmarks);
                 }
-                if self.popup.kind == Some(PopKind::Bar) {
+                if self.w.popup.kind == Some(PopKind::Bar) {
                     self.hide_popup();
                 }
                 self.render();
@@ -1926,7 +2239,7 @@ impl App {
                 let url = take_str(&mut v, "url");
                 let Some(b) = self.bookmarks.iter().find(|b| b.url == url) else { return };
                 let state = json!({ "mode": "bmedit", "url": b.url, "title": b.title, "folder": b.folder, "folders": self.folders });
-                let x = v["x"].as_f64().unwrap_or(self.popup.x); // sin x: desde otra burbuja, en el mismo lugar
+                let x = v["x"].as_f64().unwrap_or(self.w.popup.x); // sin x: desde otra burbuja, en el mismo lugar
                 self.bar_popup(state, x);
             }
 
@@ -1937,7 +2250,7 @@ impl App {
                     return;
                 }
                 // Segundo clic en la misma carpeta: se cierra.
-                if self.popup.kind == Some(PopKind::Bar) && self.open_folder.as_deref() == Some(name.as_str()) {
+                if self.w.popup.kind == Some(PopKind::Bar) && self.w.open_folder.as_deref() == Some(name.as_str()) {
                     self.hide_popup();
                     return;
                 }
@@ -1948,15 +2261,15 @@ impl App {
                     .map(|b| json!({ "title": b.title, "url": b.url, "icon": self.favicons.get(&b.url) }))
                     .collect();
                 let state = json!({ "mode": "folder", "name": name, "items": items });
-                let x = v["x"].as_f64().unwrap_or(self.popup.x); // sin x: desde otra burbuja, en el mismo lugar
+                let x = v["x"].as_f64().unwrap_or(self.w.popup.x); // sin x: desde otra burbuja, en el mismo lugar
                 self.bar_popup(state, x);
-                self.open_folder = Some(name);
+                self.w.open_folder = Some(name);
             }
             "folder-ask" => {
                 // Nueva carpeta, o renombrar una ("old"): misma burbuja con un campo.
                 let old = take_str(&mut v, "old");
                 let state = json!({ "mode": "foldername", "old": old });
-                let x = v["x"].as_f64().unwrap_or(self.popup.x); // sin x: desde otra burbuja, en el mismo lugar
+                let x = v["x"].as_f64().unwrap_or(self.w.popup.x); // sin x: desde otra burbuja, en el mismo lugar
                 self.bar_popup(state, x);
             }
             "folder-save" => {
@@ -2040,7 +2353,7 @@ impl App {
                     self.history.clear();
                     self.history.flush();
                 }
-                if let Err(e) = clear_browsing_data(&self.toolbar, history, cookies, cache, site, self.proxy.clone()) {
+                if let Err(e) = clear_browsing_data(&self.w.toolbar, history, cookies, cache, site, self.proxy.clone()) {
                     self.result("clear-data", Err(e));
                 }
             }
@@ -2076,11 +2389,11 @@ impl App {
 
             // --- ventana sin marco ---
             "win-drag" => {
-                let _ = self.window.drag_window();
+                let _ = self.w.window.drag_window();
             }
-            "win-max" => self.window.set_maximized(!self.window.is_maximized()),
-            "win-min" => self.window.set_minimized(true),
-            "win-close" => self.quit = true,
+            "win-max" => self.w.window.set_maximized(!self.w.window.is_maximized()),
+            "win-min" => self.w.window.set_minimized(true),
+            "win-close" => self.close_win(),
             "win-resize" => {
                 use tao::window::ResizeDirection as D;
                 let dir = match v["dir"].as_str().unwrap_or("") {
@@ -2088,7 +2401,7 @@ impl App {
                     "NorthEast" => D::NorthEast,
                     _ => D::North,
                 };
-                let _ = self.window.drag_resize_window(dir);
+                let _ = self.w.window.drag_resize_window(dir);
             }
 
             // --- configuración ---
@@ -2100,7 +2413,7 @@ impl App {
                     let (was, now) = (self.settings.adblock, s.adblock);
                     if s.antitrack != self.settings.antitrack {
                         self.antitrack.store(s.antitrack, std::sync::atomic::Ordering::Relaxed);
-                        for v in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
+                        for v in self.all_tabs().filter_map(|t| t.view.as_ref()) {
                             privacy::set_level(&v.webview(), s.antitrack);
                         }
                     }
@@ -2125,7 +2438,7 @@ impl App {
     fn suggest(&mut self, q: &str, x: f64, w: f64) {
         let q = q.trim();
         if q.is_empty() {
-            if self.popup.kind == Some(PopKind::Suggest) {
+            if self.w.popup.kind == Some(PopKind::Suggest) {
                 self.hide_popup();
             }
             self.ui_call("ui.suggestions([])");
@@ -2162,12 +2475,12 @@ impl App {
         if !self.vault.is_unlocked() {
             return;
         }
-        let Some(view) = self.tabs.get(self.active).and_then(|t| t.view.as_ref()) else { return };
+        let Some(view) = self.w.tabs.get(self.w.active).and_then(|t| t.view.as_ref()) else { return };
         let Ok(url) = view.url() else { return };
         let origin = origin_of(&url);
         let cred = self.vault.get(&origin, user).or_else(|| self.vault.find(&origin).into_iter().next());
         let Some(c) = cred else { return };
-        self.last_fill = Some((self.tabs[self.active].id, origin.clone(), c.username.clone()));
+        self.last_fill = Some((self.w.tabs[self.w.active].id, origin.clone(), c.username.clone()));
         // Solo se rellena si el origen ACTUAL de la pestaña coincide con el guardado.
         let js = Zeroizing::new(format!(
             "window.__navFill && window.__navFill({}, {})",
@@ -2225,21 +2538,21 @@ impl App {
             }
             "tabs" => {
                 let t = brave.tabs()?;
-                let open: HashSet<String> = self.tabs.iter().map(|t| t.live_url()).collect();
+                let open: HashSet<String> = self.w.tabs.iter().map(|t| t.live_url()).collect();
                 let mut added = 0;
                 for st in t.tabs.iter().filter(|st| !open.contains(&st.url)) {
                     let id = self.alloc_id();
                     // Quedan suspendidas: no cargan hasta que se abren.
-                    self.tabs.push(Tab::new(id, &st.url, &st.title, st.pinned));
+                    self.w.tabs.push(Tab::new(id, &st.url, &st.title, st.pinned));
                     added += 1;
                 }
                 // Si solo había una pestaña en blanco, se reemplaza.
-                if added > 0 && self.tabs.len() > added && self.tabs[0].url == NEW_TAB && self.tabs.len() - added == 1 {
-                    let id = self.tabs[0].id;
+                if added > 0 && self.w.tabs.len() > added && self.w.tabs[0].url == NEW_TAB && self.w.tabs.len() - added == 1 {
+                    let id = self.w.tabs[0].id;
                     self.close_tab(id);
                 }
                 self.save_session();
-                let urls: Vec<String> = self.tabs.iter().map(|t| t.url.clone()).collect();
+                let urls: Vec<String> = self.w.tabs.iter().map(|t| t.url.clone()).collect();
                 self.import_brave_icons(&brave, &urls);
                 let note = if t.stale { " (de la sesión anterior: Brave está abierto)" } else { "" };
                 Ok(format!("{added} pestañas abiertas{note}"))
@@ -2339,7 +2652,7 @@ impl App {
         if self.is_bookmarked(&url) {
             self.bookmarks.retain(|b| bm_key(&b.url) != key);
         } else {
-            let title = self.tabs[self.active].title.clone();
+            let title = self.w.tabs[self.w.active].title.clone();
             let url = clean_url(&url);
             self.bookmarks.push(Bookmark { title: if title.is_empty() { url.clone() } else { title }, url, folder: String::new() });
         }
@@ -2370,15 +2683,20 @@ impl App {
         }
     }
 
-    fn apply_theme(&self) {
+    /// Tema en todas las ventanas.
+    fn apply_theme(&mut self) {
+        self.for_each_win(|app| app.apply_theme_win());
+    }
+
+    fn apply_theme_win(&self) {
         let t = &self.settings.theme;
         // El esquema de color es del perfil: aplica a barra, burbuja y páginas que respetan prefers-color-scheme.
-        let _ = self.toolbar.set_theme(wry_theme(t));
-        let _ = self.popup_view.set_theme(wry_theme(t));
-        self.window.set_theme(tao_theme(t));
+        let _ = self.w.toolbar.set_theme(wry_theme(t));
+        let _ = self.w.popup_view.set_theme(wry_theme(t));
+        self.w.window.set_theme(tao_theme(t));
         let bg = self.bg_color();
-        self.window.set_background_color(Some(bg));
-        for v in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
+        self.w.window.set_background_color(Some(bg));
+        for v in self.w.tabs.iter().filter_map(|t| t.view.as_ref()) {
             let _ = v.set_theme(wry_theme(t));
             let _ = v.set_background_color(bg);
         }
@@ -2389,7 +2707,7 @@ impl App {
         let dark = match self.settings.theme.as_str() {
             "dark" => true,
             "light" => false,
-            _ => self.window.theme() == tao::window::Theme::Dark,
+            _ => self.w.window.theme() == tao::window::Theme::Dark,
         };
         if dark { (0x1f, 0x21, 0x25, 255) } else { (255, 255, 255, 255) }
     }
@@ -2411,17 +2729,18 @@ impl App {
     }
 
     fn render(&self) {
-        let Some(tab) = self.tabs.get(self.active) else { return };
+        let Some(tab) = self.w.tabs.get(self.w.active) else { return };
         let url = self.current_url();
         let origin = origin_of(&url);
         let tabs: Vec<Value> = self
+            .w
             .tabs
             .iter()
             .enumerate()
             .map(|(i, t)| {
                 json!({
-                    "id": t.id, "title": t.title, "url": t.url, "active": i == self.active,
-                    "pinned": t.pinned, "icon": self.favicons.get(&t.url), "suspended": t.view.is_none() && i != self.active, "loading": t.loading,
+                    "id": t.id, "title": t.title, "url": t.url, "active": i == self.w.active,
+                    "pinned": t.pinned, "icon": self.favicons.get(&t.url), "suspended": t.view.is_none() && i != self.w.active, "loading": t.loading,
                 })
             })
             .collect();
@@ -2437,7 +2756,7 @@ impl App {
             "downloads": self.downloads.iter().take(100).collect::<Vec<_>>(),
             "dlDir": self.dl_hook.dir.borrow().display().to_string(),
             "settings": self.settings,
-            "maximized": self.maximized,
+            "maximized": self.w.maximized,
             "engines": engines,
             "private": self.private,
             "zoom": tab.zoom,
@@ -2446,32 +2765,44 @@ impl App {
         self.ui_call(&format!("ui.render({state})"));
         self.popup_call(&format!("pop.accent({})", json!(self.settings.accent)));
         // Burbuja de descargas abierta: se refresca con el progreso.
-        if self.popup.kind == Some(PopKind::Downloads) {
+        if self.w.popup.kind == Some(PopKind::Downloads) {
             self.popup_call(&format!("pop.update({})", self.downloads_state()));
         }
     }
 
     fn ui_call(&self, js: &str) {
-        let _ = self.toolbar.evaluate_script(&format!("window.ui && {js}"));
+        let _ = self.w.toolbar.evaluate_script(&format!("window.ui && {js}"));
     }
 
     fn update_title(&self) {
-        let t = self.tabs.get(self.active).map(|t| t.title.as_str()).unwrap_or("");
+        let t = self.w.tabs.get(self.w.active).map(|t| t.title.as_str()).unwrap_or("");
         let app = if self.private { "Duckint (privada)" } else { "Duckint" };
-        self.window.set_title(&if t.is_empty() { app.to_string() } else { format!("{t} — {app}") });
+        self.w.window.set_title(&if t.is_empty() { app.to_string() } else { format!("{t} — {app}") });
     }
 
     fn save_session(&self) {
         if self.private {
             return; // la ventana privada no deja sesión que restaurar
         }
+        let tabs = |w: &Win| -> Vec<SessionTab> {
+            w.tabs.iter().map(|t| SessionTab { url: t.live_url(), title: t.title.clone(), pinned: t.pinned }).collect()
+        };
+        // La ventana de trabajo va como principal; las demás, en `windows`.
         let s = Session {
-            tabs: self
-                .tabs
+            tabs: tabs(&self.w),
+            active: self.w.active,
+            bounds: win_bounds(&self.w.window),
+            maximized: self.w.window.is_maximized(),
+            windows: self
+                .others
                 .iter()
-                .map(|t| SessionTab { url: t.live_url(), title: t.title.clone(), pinned: t.pinned })
+                .map(|o| store::SessionWin {
+                    tabs: tabs(o),
+                    active: o.active,
+                    bounds: win_bounds(&o.window),
+                    maximized: o.window.is_maximized(),
+                })
                 .collect(),
-            active: self.active,
         };
         store::save(&self.paths.session, &s);
     }
@@ -2483,7 +2814,6 @@ impl App {
 
     fn housekeeping(&mut self) {
         let mut changed = false;
-        let active = self.active;
         let suspend = self.settings.suspend_minutes;
         let downloading: HashSet<u64> = self.dl_tab.values().copied().collect();
         // Con poca RAM libre en el PC se suspende antes, para que la pestaña activa no tenga que paginar.
@@ -2498,48 +2828,66 @@ impl App {
         if suspend > 0 || low_memory {
             let normal = if suspend > 0 { Duration::from_secs(suspend * 60) } else { Duration::MAX };
             let after = if low_memory { normal.min(LOW_MEMORY_SUSPEND) } else { normal };
-            for (i, t) in self.tabs.iter_mut().enumerate() {
-                let eligible = i != active
-                    && !t.pinned
-                    && !t.in_call // Meet/Teams: suspenderla corta la llamada
-                    && t.view.is_some()
-                    && !downloading.contains(&t.id)
-                    && t.last_active.elapsed() >= after;
-                if !eligible || t.view.as_ref().is_some_and(playing_audio) {
-                    continue; // no cortar música/videos de fondo
+            // Cada ventana suspende sus pestañas de fondo; la activa de cada una queda viva.
+            let mut win_changed = Vec::new();
+            self.for_each_win(|app| {
+                let c = app.suspend_idle(after, &downloading);
+                win_changed.push(c);
+                if c {
+                    app.render();
                 }
-                t.url = t.live_url(); // la página donde quedó, no la de la carga inicial
-                t.restore = t.scroll_y > 0.0 || t.media_t > 5.0;
-                let dt = Instant::now();
-                t.view = None; // destruye el renderer de la pestaña
-                trace::log(&format!("suspender (destruir vista) {} ms: {}", dt.elapsed().as_millis(), t.url));
-                self.adblock_hooked.remove(&t.id);
-                t.loading = false;
-                changed = true;
-            }
+            });
+            changed = win_changed.contains(&true);
         }
         if self.vault.is_unlocked() && self.vault.idle_for() >= Duration::from_secs(self.settings.autolock_minutes * 60) {
             self.vault.lock();
-            changed = true;
+            self.for_each_win(|app| app.render()); // el candado de la bóveda está en todas las barras
         }
         self.history.flush();
         self.favicons.flush();
         if changed {
-            self.render();
+            self.save_session(); // las suspendidas guardan la página donde quedaron
         }
         // Foto del estado cada ~5 minutos (10 vueltas de 30 s).
         if trace::TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 10 == 0 {
-            let live = self.tabs.iter().filter(|t| t.view.is_some()).count();
+            let total = self.all_tabs().count();
+            let live = self.all_tabs().filter(|t| t.view.is_some()).count();
             trace::log(&format!(
-                "estado: {} pestañas ({live} vivas, {} suspendidas), RAM libre {} MB, bloqueos de anuncios {} / {} peticiones revisadas",
-                self.tabs.len(),
-                self.tabs.len() - live,
+                "estado: {} ventanas, {total} pestañas ({live} vivas, {} suspendidas), RAM libre {} MB, bloqueos de anuncios {} / {} peticiones revisadas",
+                self.others.len() + 1,
+                total - live,
                 available_memory_mb().unwrap_or(0),
                 trace::BLOCKED.load(std::sync::atomic::Ordering::Relaxed),
                 trace::CHECKED.load(std::sync::atomic::Ordering::Relaxed),
             ));
         }
         self.next_tick = Instant::now() + HOUSEKEEPING_EVERY;
+    }
+
+    /// Suspende (destruye la vista de) las pestañas de fondo de la ventana de trabajo sin uso hace `after`.
+    fn suspend_idle(&mut self, after: Duration, downloading: &HashSet<u64>) -> bool {
+        let mut changed = false;
+        let active = self.w.active;
+        for (i, t) in self.w.tabs.iter_mut().enumerate() {
+            let eligible = i != active
+                && !t.pinned
+                && !t.in_call // Meet/Teams: suspenderla corta la llamada
+                && t.view.is_some()
+                && !downloading.contains(&t.id)
+                && t.last_active.elapsed() >= after;
+            if !eligible || t.view.as_ref().is_some_and(playing_audio) {
+                continue; // no cortar música/videos de fondo
+            }
+            t.url = t.live_url(); // la página donde quedó, no la de la carga inicial
+            t.restore = t.scroll_y > 0.0 || t.media_t > 5.0;
+            let dt = Instant::now();
+            t.view = None; // destruye el renderer de la pestaña
+            trace::log(&format!("suspender (destruir vista) {} ms: {}", dt.elapsed().as_millis(), t.url));
+            self.adblock_hooked.remove(&t.id);
+            t.loading = false;
+            changed = true;
+        }
+        changed
     }
 }
 
