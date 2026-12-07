@@ -52,6 +52,10 @@ $links = @(
     (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Duckint.lnk'),
     (Join-Path ([Environment]::GetFolderPath('Programs')) 'Duckint.lnk')
 )
+# Ancla de la barra de tareas: solo si existe (anclar es decisión del usuario). Si apunta a target\release,
+# abrir desde ahí bloquea el exe y el próximo cargo build falla con "Access is denied".
+$pin = Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\Duckint.lnk'
+if (Test-Path $pin) { $links += $pin }
 foreach ($l in $links) {
     $s = $sh.CreateShortcut($l)
     $s.TargetPath = $exe; $s.WorkingDirectory = $destDir; $s.IconLocation = "$exe,0"
