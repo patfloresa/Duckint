@@ -1453,8 +1453,18 @@ impl App {
         }
     }
 
+    /// Pestaña nueva al final de la barra (Ctrl+T, +, marcadores, enlaces de otros programas).
     fn new_tab(&mut self, url: &str) {
-        let pos = (self.w.active + 1).min(self.w.tabs.len());
+        self.new_tab_at(url, self.w.tabs.len());
+    }
+
+    /// Enlace que abre una página (target=_blank, window.open): junto a la pestaña que lo abrió.
+    fn new_tab_next(&mut self, url: &str) {
+        self.new_tab_at(url, self.w.active + 1);
+    }
+
+    fn new_tab_at(&mut self, url: &str, pos: usize) {
+        let pos = pos.min(self.w.tabs.len());
         // Pestaña nueva en blanco: se usa la vista que ya está creada de antemano (aparece al
         // instante, sin crear un WebView en ese momento) y se prepara otra en segundo plano.
         let tab = match self.spare.take().filter(|_| url == NEW_TAB) {
@@ -1741,7 +1751,7 @@ impl App {
             }
             UserEvent::OpenTab { url, .. } => {
                 if guard::web_url(&url) {
-                    self.new_tab(&url);
+                    self.new_tab_next(&url);
                 }
             }
             UserEvent::Zoom { tab, factor } => self.on_zoom(tab, factor),
