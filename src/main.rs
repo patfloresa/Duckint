@@ -87,6 +87,8 @@ enum UserEvent {
     MakeSpare,
     /// Plazo máximo para mostrar una pestaña que se está recargando.
     Reveal(u64),
+    /// Devolver el foco a la barra de direcciones de una pestaña nueva (WebView2 lo toma al mostrarse).
+    FocusAddress(u64),
     /// Latido del trace: si llega atrasado, el hilo de la interfaz estuvo trabado.
     Ping(Instant),
 }
@@ -1381,14 +1383,19 @@ impl App {
             && on_screen.is_some_and(|id| self.tab_idx(id).is_some_and(|i| self.w.tabs[i].view.is_some()));
         let tab = &mut self.w.tabs[idx];
         tab.last_active = Instant::now();
+        // Pestaña en blanco: el foco va a la barra de direcciones para escribir de inmediato.
+        let blank = tab.url == NEW_TAB && tab.live_url() == NEW_TAB;
         if let Some(v) = &tab.view {
             let _ = v.set_memory_usage_level(MemoryUsageLevel::Normal);
             if !hold {
                 let _ = v.set_visible(!self.w.panel);
-                if !self.w.panel {
+                if !self.w.panel && !blank {
                     let _ = v.focus();
                 }
             }
+        }
+        if blank && !self.w.panel {
+            self.focus_address();
         }
         for id in [prev_id, on_screen].into_iter().flatten() {
             if id == new_id || (hold && Some(id) == on_screen) {
@@ -1462,10 +1469,27 @@ impl App {
             None => Tab::new(self.alloc_id(), url, "", false),
         };
         self.w.tabs.insert(pos, tab); // pos > active: el índice activo no se desplaza
-        self.activate(pos);
+        self.activate(pos); // en blanco: activate ya deja el foco en la barra de direcciones
         if url == NEW_TAB {
-            self.focus_address();
+            // La vista recién mostrada toma el foco un instante después: se reafirma.
+            let (p, id) = (self.proxy.clone(), self.w.tabs[pos].id);
+            std::thread::spawn(move || {
+                for ms in [60, 250] {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    let _ = p.send_event(UserEvent::FocusAddress(id));
+                }
+            });
             self.schedule_spare(Duration::from_millis(1200));
+        }
+    }
+
+    /// Si la pestaña sigue activa y en blanco, el foco vuelve a la barra sin pisar lo tecleado.
+    fn refocus_address(&mut self, tab: u64) {
+        let Some(i) = self.tab_idx(tab) else { return };
+        let t = &self.w.tabs[i];
+        if i == self.w.active && !self.w.panel && t.url == NEW_TAB && t.live_url() == NEW_TAB {
+            let _ = self.w.toolbar.focus();
+            self.ui_call("ui.focusAddress(true)");
         }
     }
 
@@ -1493,6 +1517,10 @@ impl App {
         if let Some(view) = self.build_view(id, NEW_TAB) {
             let _ = view.set_memory_usage_level(MemoryUsageLevel::Low);
             self.spare = Some((id, view));
+            // Crear un WebView2 le quita el foco a la ventana: si se estaba escribiendo en la barra
+            // de una pestaña nueva, se le devuelve sin pisar lo tecleado.
+            let active = self.active_id();
+            self.refocus_address(active);
         }
     }
 
@@ -1696,6 +1724,7 @@ impl App {
             // se saltaría el bloqueo de Chromium a file:, y una página podría abrir archivos locales.
             UserEvent::MakeSpare => self.make_spare(),
             UserEvent::Reveal(tab) => self.reveal_now(tab),
+            UserEvent::FocusAddress(tab) => self.refocus_address(tab),
             UserEvent::NavStart { tab } => {
                 if let Some(i) = self.tab_idx(tab) {
                     if !self.w.tabs[i].loading {

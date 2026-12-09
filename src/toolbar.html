@@ -211,6 +211,8 @@
   };
   let S = { tabs: [], url: '', bookmarks: [], vault: 'none', creds: [], downloads: [], settings: {}, engines: [] };
   let panelName = null, editingAddr = false, sug = [], sel = 0;
+  // Lo escrito en la barra de direcciones sin confirmar, por pestaña: se conserva al cambiar de pestaña.
+  const drafts = new Map();
 
   // ---------- color de acento ----------
   const ACCENTS = { blue: ['#2563eb', '#3b82f6', 'Azul'], green: ['#16a34a', '#22c55e', 'Verde'], purple: ['#7c3aed', '#a78bfa', 'Morado'], orange: ['#ea580c', '#fb923c', 'Naranja'], pink: ['#db2777', '#f472b6', 'Rosa'] };
@@ -363,6 +365,7 @@
     seenTabs = new Set(S.tabs.map((t) => t.id)); // las que no estaban entran con animación
     // Pestaña activa siempre a la vista: con la franja llena, una nueva quedaba fuera (al final).
     const act = S.tabs.find((t) => t.active);
+    const switched = (act ? act.id : null) !== lastActiveId;
     if (act && (act.id !== lastActiveId || S.tabs.length !== lastTabCount)) {
       const node = $('tab-' + act.id);
       if (node) node.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -377,7 +380,11 @@
     const zoom = Math.round((S.zoom || 1) * 100);
     $('zoom').classList.toggle('changed', zoom !== 100);
     $('zpct').textContent = zoom + ' %';
-    if (!editingAddr) $('addr').value = S.url;
+    for (const id of drafts.keys()) if (!S.tabs.some((t) => t.id === id)) drafts.delete(id);
+    if (!editingAddr || switched) {
+      const d = act && drafts.get(act.id);
+      $('addr').value = d !== undefined ? d : S.url;
+    }
     $('star').classList.toggle('on', !!S.bookmarked);
     $('star').innerHTML = S.bookmarked ? '&#9733;' : '&#9734;';
     $('star').disabled = !S.url;
@@ -724,7 +731,12 @@
   const hideSug = () => { sug = []; sel = 0; send({ t: 'suggest-hide' }); };
   addr.addEventListener('focus', () => { editingAddr = true; addr.select(); });
   addr.addEventListener('blur', () => { editingAddr = false; setTimeout(hideSug, 150); render(); });
+  const activeId = () => { const a = S.tabs.find((t) => t.active); return a ? a.id : null; };
   addr.addEventListener('input', () => {
+    const id = activeId();
+    if (id !== null) {
+      if (addr.value === '' || addr.value === S.url) drafts.delete(id); else drafts.set(id, addr.value);
+    }
     const r = addr.getBoundingClientRect();
     send({ t: 'suggest', q: addr.value, x: r.left, w: Math.max(r.width, 320) });
   });
@@ -737,10 +749,11 @@
     if (e.key === 'Enter' && addr.value.trim()) {
       const url = sug.length ? sug[sel].url : addr.value.trim();
       hideSug();
+      drafts.delete(activeId());
       send({ t: 'navigate', url });
       addr.blur();
     }
-    if (e.key === 'Escape') { hideSug(); addr.blur(); }
+    if (e.key === 'Escape') { hideSug(); drafts.delete(activeId()); addr.value = S.url; addr.blur(); }
   });
   document.addEventListener('keydown', (e) => {
     const k = (e.key || '').toLowerCase();
@@ -765,7 +778,11 @@
   // ---------- API llamada desde Rust ----------
   window.ui = {
     render(state) { S = state; render(); },
-    focusAddress() { addr.focus(); addr.select(); },
+    // keep: si ya se está escribiendo, solo recupera el foco sin seleccionar (no pisar lo tecleado).
+    focusAddress(keep) {
+      if (keep && editingAddr) { addr.focus(); return; }
+      addr.focus(); addr.select();
+    },
     openPanel,
     suggestions(items) { sug = items; sel = 0; },
     result(r) {
