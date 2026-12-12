@@ -229,6 +229,23 @@ fn save_dialog(owner: HWND, dir: &Path, name: &str) -> Option<PathBuf> {
     }
 }
 
+/// Estado real de cada descarga viva: (id, estado, recibidos, total). Respaldo de los eventos
+/// BytesReceivedChanged/StateChanged, que WebView2 a veces no entrega (p. ej. si la descarga
+/// terminó mientras estaba abierto el diálogo "Guardar como") y la descarga quedaba "Descargando".
+pub fn poll(ops: &Ops) -> Vec<(u64, &'static str, i64, i64)> {
+    ops.borrow()
+        .iter()
+        .filter_map(|(&id, op)| {
+            let (state, received) = state_of(op).ok()?;
+            let mut total = 0i64;
+            unsafe {
+                let _ = op.TotalBytesToReceive(&mut total);
+            }
+            Some((id, state, received, total))
+        })
+        .collect()
+}
+
 pub fn control(ops: &Ops, id: u64, action: &str) {
     if let Some(op) = ops.borrow().get(&id) {
         unsafe {

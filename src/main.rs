@@ -91,6 +91,8 @@ enum UserEvent {
     FocusAddress(u64),
     /// Latido del trace: si llega atrasado, el hilo de la interfaz estuvo trabado.
     Ping(Instant),
+    /// Revisar el estado real de las descargas vivas (respaldo de los eventos de WebView2).
+    DlPoll,
 }
 
 pub mod trace {
@@ -521,6 +523,13 @@ fn main() {
     app.activate(first);
     app.w.window.set_focus();
     app.schedule_spare(Duration::from_secs(3)); // tras el arranque, sin frenar la primera página
+    {
+        let p = app.proxy.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(1));
+            if p.send_event(UserEvent::DlPoll).is_err() { break }
+        });
+    }
 
     trace::log(&format!(
         "arranque: primera vista creada. {} pestañas en sesión; bloqueador={} anti-rastreo={} gpu={} suspender a los {} min; RAM libre {} MB",
@@ -1781,6 +1790,7 @@ impl App {
                 }
             }
             UserEvent::Dl(tab, e) => self.on_download(tab, e),
+            UserEvent::DlPoll => self.poll_downloads(),
             UserEvent::BraveIcons { found, tried } => {
                 for h in &tried {
                     match found.get(h) {
@@ -1802,6 +1812,20 @@ impl App {
             }
             UserEvent::Cleared(r) => self.result("clear-data", r),
             UserEvent::Ping(_) => {}
+        }
+    }
+
+    /// Si WebView2 no avisó un cambio (terminó, falló, avanzó), se aplica como si lo hubiera hecho.
+    fn poll_downloads(&mut self) {
+        for (id, state, received, total) in downloads::poll(&self.dl_hook.ops) {
+            let Some(d) = self.downloads.iter().find(|d| d.id == id) else { continue };
+            let tab = self.dl_tab.get(&id).copied().unwrap_or(0);
+            if d.state != state {
+                trace::log(&format!("descarga {id}: cambio de estado sin evento ({} -> {state})", d.state));
+                self.on_download(tab, DlEvent::State { id, state, received });
+            } else if d.received != received {
+                self.on_download(tab, DlEvent::Progress { id, received, total });
+            }
         }
     }
 
