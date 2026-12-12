@@ -622,17 +622,21 @@ fn build_win(
         .with_min_inner_size(tao::dpi::LogicalSize::new(560.0, 380.0))
         // Sin barra de título de Windows: la zona de pestañas hace de barra (arrastrar, doble clic, botones).
         .with_decorations(false)
-        .with_undecorated_shadow(true);
+        .with_undecorated_shadow(true)
+        // Oculta hasta tener fondo y barra con el tema: sin destello blanco al abrir.
+        .with_visible(false)
+        .with_theme(tao_theme(&settings.theme));
     if let Some((x, y, w, h)) = bounds.filter(|b| b.2 >= 200 && b.3 >= 150 && on_some_monitor(target, b.0, b.1)) {
         b = b
             .with_position(tao::dpi::PhysicalPosition::new(x, y))
             .with_inner_size(tao::dpi::PhysicalSize::new(w, h));
     }
     let window = b.build(target).expect("no se pudo crear la ventana");
+    let bg = theme_bg(&settings.theme, &window);
+    window.set_background_color(Some(bg));
     if maximized {
         window.set_maximized(true);
     }
-    window.set_theme(tao_theme(&settings.theme));
     round_window(&window);
     let wid = window.id();
     let (w, _) = logical_size(&window);
@@ -644,6 +648,7 @@ fn build_win(
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_bounds(rect(0.0, 0.0, w, TOOLBAR_H))
         .with_theme(wry_theme(&settings.theme))
+        .with_background_color(bg)
         .with_devtools(cfg!(debug_assertions))
         .with_ipc_handler(move |req| {
             if guard::chrome_nav_ok(&req.uri().to_string()) {
@@ -660,6 +665,7 @@ fn build_win(
         .with_bounds(rect(0.0, POPUP_Y, POPUP_W, 120.0))
         .with_visible(false)
         .with_theme(wry_theme(&settings.theme))
+        .with_background_color(bg)
         .with_devtools(cfg!(debug_assertions))
         .with_ipc_handler(move |req| {
             if guard::chrome_nav_ok(&req.uri().to_string()) {
@@ -668,6 +674,7 @@ fn build_win(
         })
         .build_as_child(&window)
         .expect("no se pudo crear la burbuja");
+    window.set_visible(true);
     Win {
         tabs: Vec::new(),
         popup_view,
@@ -1536,6 +1543,11 @@ impl App {
 
     fn close_tab(&mut self, id: u64) {
         let Some(idx) = self.tab_idx(id) else { return };
+        // Cerrar la única pestaña de la única ventana cierra el navegador (como Ctrl+W en otros navegadores).
+        if self.w.tabs.len() == 1 && self.others.is_empty() {
+            self.quit = true;
+            return;
+        }
         let was_active = idx == self.w.active;
         if was_active && self.w.popup.kind == Some(PopKind::Find) {
             self.hide_popup();
@@ -1570,12 +1582,7 @@ impl App {
         self.forget_tab(id);
         if self.w.tabs.is_empty() {
             // Última pestaña de una ventana entre varias: se cierra la ventana (como en Chrome).
-            if !self.others.is_empty() {
-                self.close_win();
-                return;
-            }
-            self.w.active = 0;
-            self.new_tab(NEW_TAB);
+            self.close_win();
             return;
         }
         if was_active {
@@ -2743,12 +2750,7 @@ impl App {
 
     /// Fondo de la ventana y de las vistas mientras la página no pinta (evita el destello blanco).
     fn bg_color(&self) -> (u8, u8, u8, u8) {
-        let dark = match self.settings.theme.as_str() {
-            "dark" => true,
-            "light" => false,
-            _ => self.w.window.theme() == tao::window::Theme::Dark,
-        };
-        if dark { (0x1f, 0x21, 0x25, 255) } else { (255, 255, 255, 255) }
+        theme_bg(&self.settings.theme, &self.w.window)
     }
 
     fn vault_state(&self) -> &'static str {
@@ -3277,6 +3279,16 @@ fn wry_theme(t: &str) -> wry::Theme {
         "dark" => wry::Theme::Dark,
         _ => wry::Theme::Auto,
     }
+}
+
+/// Color de fondo según el tema elegido ("system" sigue el modo claro/oscuro de Windows).
+fn theme_bg(t: &str, window: &Window) -> (u8, u8, u8, u8) {
+    let dark = match t {
+        "dark" => true,
+        "light" => false,
+        _ => window.theme() == tao::window::Theme::Dark,
+    };
+    if dark { (0x1f, 0x21, 0x25, 255) } else { (255, 255, 255, 255) }
 }
 
 fn tao_theme(t: &str) -> Option<tao::window::Theme> {
