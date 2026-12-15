@@ -20,6 +20,9 @@ en HKCU y reapunta los accesos directos):
 
 Después se elige como predeterminado en Configuración → Aplicaciones predeterminadas → Duckint.
 
+Para compartirlo, `.\tools\empaquetar.ps1` genera `target\instalador\Duckint-<versión>-instalador.exe` (por usuario, sin
+administrador; necesita Inno Setup 6 y signtool). Sin `-Huella` firma con un certificado autofirmado, así que SmartScreen avisa en otros PCs.
+
 ## Qué hace
 
 | Función | Detalle |
