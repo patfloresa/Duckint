@@ -20,6 +20,8 @@ use zeroize::{Zeroize, Zeroizing};
 const ARGON_M_KIB: u32 = 64 * 1024;
 const ARGON_T: u32 = 3;
 const ARGON_P: u32 = 1;
+/// Largo permitido al crear una bóveda (las ya creadas se abren con la clave que tengan).
+const MASTER_LEN: std::ops::RangeInclusive<usize> = 8..=16;
 const DPAPI_ENTROPY: &[u8] = b"navegador-rust/vault/v1";
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -81,8 +83,8 @@ impl Vault {
         if self.exists() {
             return Err("La bóveda ya existe".into());
         }
-        if master.chars().count() < 8 {
-            return Err("La contraseña maestra debe tener al menos 8 caracteres".into());
+        if !MASTER_LEN.contains(&master.chars().count()) {
+            return Err(format!("La contraseña maestra debe tener entre {} y {} caracteres", MASTER_LEN.start(), MASTER_LEN.end()));
         }
         self.salt = <[u8; 16]>::generate();
         self.params = (ARGON_M_KIB, ARGON_T, ARGON_P);
@@ -293,6 +295,8 @@ mod tests {
         let path = dir.join("vault.bin");
         let _ = std::fs::remove_file(&path);
         let mut v = Vault::new(path.clone());
+        assert!(v.create("siete-7").is_err());
+        assert!(v.create("diecisiete-letras").is_err());
         v.create("maestra-segura").unwrap();
         v.upsert("https://ejemplo.cl", "ana", "s3creta").unwrap();
         v.lock();

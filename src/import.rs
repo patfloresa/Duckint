@@ -1,12 +1,12 @@
-//! Importación desde Brave (sirve igual para Chrome/Edge cambiando la carpeta de datos).
+//! Importación desde otros navegadores basados en Chromium (ver `SOURCES`).
 //!
 //! - Marcadores: `Bookmarks` (JSON).
-//! - Pestañas: último `Sessions/Session_*` (formato SNSS de Chromium). Con Brave abierto, el archivo
+//! - Pestañas: último `Sessions/Session_*` (formato SNSS de Chromium). Con el navegador abierto, el archivo
 //!   de la sesión en curso está bloqueado y se usa el más reciente que se pueda leer.
-//! - Historial: `History` (SQLite), copiado a un temporal porque Brave lo tiene abierto.
+//! - Historial: `History` (SQLite), copiado a un temporal porque el navegador lo tiene abierto.
 //! - Contraseñas: `Login Data` (SQLite). Las cifradas con "v10" se descifran con la llave de
 //!   `Local State` (DPAPI del usuario). Las "v20" (cifrado ligado a la app, Chromium 127+) solo las
-//!   puede descifrar Brave: para esas se usa el CSV que exporta Brave, que se borra al terminar.
+//!   puede descifrar el propio navegador: para esas se usa el CSV que exporta, que se borra al terminar.
 
 use crate::store::{Bookmark, SessionTab};
 use aes_gcm::aead::{Aead, KeyInit, Nonce};
@@ -17,7 +17,33 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
-pub struct Brave {
+/// Navegador de origen soportado. Para agregar otro basado en Chromium basta una fila en `SOURCES`.
+pub struct Source {
+    pub id: &'static str,
+    pub name: &'static str,
+    /// Carpeta de datos, dentro de %LOCALAPPDATA% (o de %APPDATA% si `roaming`).
+    dir: &'static str,
+    roaming: bool,
+    /// Página donde se exportan las contraseñas a CSV.
+    pub passwords_page: &'static str,
+}
+
+pub const SOURCES: &[Source] = &[
+    Source { id: "brave", name: "Brave", dir: r"BraveSoftware\Brave-Browser\User Data", roaming: false, passwords_page: "brave://password-manager/settings" },
+    Source { id: "edge", name: "Edge", dir: r"Microsoft\Edge\User Data", roaming: false, passwords_page: "edge://wallet/passwords" },
+    Source { id: "chrome", name: "Chrome", dir: r"Google\Chrome\User Data", roaming: false, passwords_page: "chrome://password-manager/settings" },
+    Source { id: "vivaldi", name: "Vivaldi", dir: r"Vivaldi\User Data", roaming: false, passwords_page: "vivaldi://password-manager/settings" },
+    Source { id: "opera", name: "Opera", dir: r"Opera Software\Opera Stable", roaming: true, passwords_page: "opera://password-manager/settings" },
+];
+
+/// Los navegadores de `SOURCES` con un perfil en este usuario (se revisa una vez por ejecución).
+pub fn installed() -> &'static [&'static Source] {
+    static FOUND: std::sync::OnceLock<Vec<&'static Source>> = std::sync::OnceLock::new();
+    FOUND.get_or_init(|| SOURCES.iter().filter(|s| Browser::open(s).is_ok()).collect())
+}
+
+pub struct Browser {
+    pub source: &'static Source,
     user_data: PathBuf,
     profile: PathBuf,
 }
@@ -30,13 +56,13 @@ pub struct Login {
 
 pub struct Passwords {
     pub logins: Vec<Login>,
-    /// Filas que no se pudieron descifrar fuera de Brave (v20).
+    /// Filas que no se pudieron descifrar fuera del navegador (v20).
     pub locked: usize,
 }
 
 pub struct Tabs {
     pub tabs: Vec<SessionTab>,
-    /// true si se usó una sesión anterior porque la actual está bloqueada (Brave abierto).
+    /// true si se usó una sesión anterior porque la actual está bloqueada (navegador abierto).
     pub stale: bool,
 }
 
@@ -47,30 +73,32 @@ pub struct HistoryItem {
     pub count: u32,
 }
 
-impl Brave {
-    /// Perfil "Default" de Brave, o el último usado según `Local State`.
-    pub fn locate() -> Result<Self, String> {
-        let user_data = dirs::data_local_dir()
-            .ok_or("No se encontró la carpeta de datos local")?
-            .join("BraveSoftware")
-            .join("Brave-Browser")
-            .join("User Data");
-        if !user_data.is_dir() {
-            return Err("No se encontró Brave en este usuario de Windows".into());
-        }
+impl Browser {
+    /// Navegador por id (`SOURCES`).
+    pub fn locate(id: &str) -> Result<Self, String> {
+        Self::open(SOURCES.iter().find(|s| s.id == id).ok_or("Navegador de origen desconocido")?)
+    }
+
+    /// Último perfil usado según `Local State`, o "Default".
+    fn open(source: &'static Source) -> Result<Self, String> {
+        let base = if source.roaming { dirs::config_dir() } else { dirs::data_local_dir() };
+        let user_data = base.ok_or("No se encontró la carpeta de datos")?.join(source.dir);
         let last = read_json(&user_data.join("Local State"))
             .ok()
             .and_then(|v| v["profile"]["last_used"].as_str().map(str::to_string))
             .filter(|p| user_data.join(p).is_dir())
             .unwrap_or_else(|| "Default".into());
         let profile = user_data.join(last);
-        Ok(Self { user_data, profile })
+        if !profile.is_dir() {
+            return Err(format!("No se encontró {} en este usuario de Windows", source.name));
+        }
+        Ok(Self { source, user_data, profile })
     }
 
     // ---------- marcadores ----------
 
     pub fn bookmarks(&self) -> Result<Vec<Bookmark>, String> {
-        let v = read_json(&self.profile.join("Bookmarks")).map_err(|e| format!("Marcadores de Brave: {e}"))?;
+        let v = read_json(&self.profile.join("Bookmarks")).map_err(|e| format!("Marcadores de {}: {e}", self.source.name))?;
         let mut out = Vec::new();
         for root in ["bookmark_bar", "other", "synced"] {
             walk_bookmarks(&v["roots"][root], &mut out);
@@ -83,7 +111,7 @@ impl Brave {
     pub fn tabs(&self) -> Result<Tabs, String> {
         let dir = self.profile.join("Sessions");
         let mut files: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&dir)
-            .map_err(|_| "Brave no tiene sesiones guardadas".to_string())?
+            .map_err(|_| format!("{} no tiene sesiones guardadas", self.source.name))?
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().starts_with("Session_"))
             .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
@@ -98,13 +126,13 @@ impl Brave {
                         return Ok(Tabs { tabs, stale });
                     }
                 }
-                Err(_) => stale = true, // bloqueado por Brave: la sesión en curso
+                Err(_) => stale = true, // bloqueado por el navegador: la sesión en curso
             }
         }
         Err(if stale {
-            "Cierra Brave para importar sus pestañas (el archivo de la sesión está en uso)".into()
+            format!("Cierra {} para importar sus pestañas (el archivo de la sesión está en uso)", self.source.name)
         } else {
-            "No se encontraron pestañas en las sesiones de Brave".into()
+            format!("No se encontraron pestañas en las sesiones de {}", self.source.name)
         })
     }
 
@@ -135,7 +163,7 @@ impl Brave {
 
     // ---------- íconos ----------
 
-    /// Favicons PNG de Brave (base `Favicons`) para los hosts pedidos: host → PNG (el más grande ≤ 32 px).
+    /// Favicons PNG del navegador (base `Favicons`) para los hosts pedidos: host → PNG (el más grande ≤ 32 px).
     pub fn favicons(&self, hosts: &std::collections::HashSet<String>) -> Result<HashMap<String, Vec<u8>>, String> {
         let tmp = TempCopy::new(&self.profile.join("Favicons"))?;
         let db = open_ro(&tmp.0)?;
@@ -200,7 +228,7 @@ impl Brave {
     }
 }
 
-/// Busca en Descargas el CSV de contraseñas más reciente exportado por Brave/Chrome
+/// Busca en Descargas el CSV de contraseñas más reciente exportado por un navegador Chromium
 /// (cabecera `name,url,username,password`).
 pub fn find_password_csv(dir: &Path) -> Option<PathBuf> {
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
@@ -303,7 +331,7 @@ fn webkit_to_unix(t: i64) -> u64 {
 
 fn open_ro(path: &Path) -> Result<rusqlite::Connection, String> {
     rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| format!("No se pudo abrir la base de Brave: {e}"))
+        .map_err(|e| format!("No se pudo abrir la base del navegador: {e}"))
 }
 
 /// Copia temporal de una base SQLite (y su -wal) que se borra al soltarla.
@@ -573,11 +601,13 @@ mod tests {
 
 #[cfg(test)]
 mod real {
-    /// Lectura real del perfil de Brave (solo conteos). `cargo test real_brave -- --ignored --nocapture`
+    /// Lectura real de los navegadores instalados (solo conteos). `cargo test real_browsers -- --ignored --nocapture`
     #[test]
     #[ignore]
-    fn real_brave() {
-        let b = super::Brave::locate().unwrap();
+    fn real_browsers() {
+        for s in super::installed() {
+        let b = super::Browser::open(s).unwrap();
+        println!("== {}", s.name);
         println!("marcadores: {:?}", b.bookmarks().map(|v| v.len()));
         match b.tabs() {
             Ok(t) => println!("pestañas: {} (stale={}) hosts: {:?}", t.tabs.len(), t.stale,
@@ -589,6 +619,7 @@ mod real {
             Ok(p) => println!("contraseñas: descifradas={} bloqueadas={}", p.logins.len(), p.locked),
             Err(e) => println!("contraseñas: ERR {e}"),
         }
+        }
     }
 }
 
@@ -598,7 +629,7 @@ mod real_origins {
     #[test]
     #[ignore]
     fn real_origins() {
-        let b = super::Brave::locate().unwrap();
+        let b = super::Browser::locate("brave").unwrap();
         let tmp = super::TempCopy::new(&b.profile.join("Login Data")).unwrap();
         let db = super::open_ro(&tmp.0).unwrap();
         let mut st = db.prepare("SELECT origin_url, signon_realm, blacklisted_by_user, length(password_value) FROM logins").unwrap();

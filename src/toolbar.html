@@ -661,38 +661,51 @@
       el('p', { textContent: 'Las contraseñas de la bóveda no se borran. Recarga la página después de borrar.', style: 'margin-top:6px' })];
   }
 
+  let impFrom = null; // navegador elegido en el panel (se mantiene al volver a abrirlo)
   function buildImport() {
+    const browsers = S.browsers || [];
+    if (!browsers.length) return [phead('Importar desde otro navegador'), el('p', { textContent: 'No se encontró Brave, Edge, Chrome, Vivaldi ni Opera en este usuario de Windows.' })];
     const locked = S.vault !== 'unlocked';
     const pw = el('input', { class: 'full', type: 'password', autocomplete: 'off',
-      placeholder: S.vault === 'none' ? 'Crea la contraseña maestra de la bóveda (mín. 8 caracteres)' : 'Contraseña maestra de la bóveda' });
+      placeholder: S.vault === 'none' ? 'Crea la contraseña maestra de la bóveda (8 a 16 caracteres)' : 'Contraseña maestra de la bóveda' });
     const go = (what) => {
       for (const k of what === 'all' ? ['bookmarks', 'tabs', 'history', 'passwords'] : [what]) {
         const s = $('imp-' + k); if (s) { s.className = 'sub'; s.textContent = 'Importando…'; }
       }
-      send({ t: 'import', what, pw: pw.value });
+      send({ t: 'import', what, from: impFrom, pw: pw.value });
     };
     const row = (kind, label, hint) => el('li', {},
       el('div', { class: 'info' }, el('div', { textContent: label }), el('div', { class: 'sub', textContent: hint }),
         el('div', { class: 'sub', id: 'imp-' + kind })),
       btn('Importar', () => go(kind)));
-    const addr = 'brave://password-manager/settings';
-    return [phead('Importar desde Brave'),
-      el('p', { textContent: 'Lee el perfil de Brave de este usuario. No borra ni cambia nada en Brave y no duplica lo que ya tienes.' }),
-      el('ul', { class: 'list' },
-        row('bookmarks', 'Marcadores', 'Barra de marcadores y otras carpetas'),
-        row('tabs', 'Pestañas abiertas', 'Se abren suspendidas. Con Brave abierto se toman las de su sesión anterior'),
-        row('history', 'Historial', 'Hasta las 5000 páginas visitadas más recientes'),
-        row('passwords', 'Contraseñas', 'Las que Brave permite leer desde fuera'),
-        row('passwords-csv', 'Contraseñas desde CSV', 'Toma el CSV exportado más reciente de Descargas y lo borra al terminar')),
+    const pick = el('div', { class: 'opts' }), top = el('div'), help = el('div');
+    const draw = () => {
+      const b = browsers.find((x) => x.id === impFrom) || browsers[0];
+      impFrom = b.id;
+      pick.replaceChildren(...browsers.map((x) => el('button', {
+        class: 'opt' + (x.id === b.id ? ' on' : ''), textContent: x.name, on: { click: () => { impFrom = x.id; draw(); } } })));
+      top.replaceChildren(
+        el('p', { textContent: 'Lee el último perfil usado de ' + b.name + '. No borra ni cambia nada ahí y no duplica lo que ya tienes.' }),
+        el('ul', { class: 'list' },
+          row('bookmarks', 'Marcadores', 'Barra de marcadores y otras carpetas'),
+          row('tabs', 'Pestañas abiertas', 'Se abren suspendidas. Con ' + b.name + ' abierto se toman las de su sesión anterior'),
+          row('history', 'Historial', 'Hasta las 5000 páginas visitadas más recientes'),
+          row('passwords', 'Contraseñas', 'Las que ' + b.name + ' permite leer desde fuera'),
+          row('passwords-csv', 'Contraseñas desde CSV', 'Toma el CSV exportado más reciente de Descargas y lo borra al terminar')));
+      help.replaceChildren(
+        el('h3', { textContent: 'Si ' + b.name + ' no deja leer las contraseñas' }),
+        el('p', { textContent: '1. En ' + b.name + ' abre ' + b.page + ' y usa «Exportar contraseñas». Guarda el archivo en Descargas.' }),
+        el('p', { textContent: '2. Vuelve aquí y pulsa Importar en «Contraseñas desde CSV». El CSV se sobrescribe y se borra al terminar.' }),
+        errBox(),
+        el('div', { class: 'actions' },
+          btn('Copiar ' + b.page, () => navigator.clipboard && navigator.clipboard.writeText(b.page)),
+          btn('Importar todo', () => go('all'), 'primary')));
+    };
+    draw();
+    return [phead('Importar desde otro navegador'), pick, top,
       locked ? el('h3', { textContent: 'Bóveda' }) : null,
       locked ? pw : null,
-      el('h3', { textContent: 'Si Brave no deja leer las contraseñas' }),
-      el('p', { textContent: '1. En Brave abre ' + addr + ' y usa «Exportar contraseñas». Guarda el archivo en Descargas.' }),
-      el('p', { textContent: '2. Vuelve aquí y pulsa Importar en «Contraseñas desde CSV». El CSV se sobrescribe y se borra al terminar.' }),
-      errBox(),
-      el('div', { class: 'actions' },
-        btn('Copiar ' + addr, () => navigator.clipboard && navigator.clipboard.writeText(addr)),
-        btn('Importar todo', () => go('all'), 'primary'))];
+      help];
   }
 
   // ---------- menú ⋮: se dibuja en la burbuja (encima de la página), no dentro de la barra ----------

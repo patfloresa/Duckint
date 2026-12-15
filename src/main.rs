@@ -65,8 +65,8 @@ enum UserEvent {
     OpenTab { tab: u64, url: String },
     Dl(u64, DlEvent),
     Favicon { tab: u64, url: String, png: Vec<u8> },
-    /// Íconos leídos de Brave en segundo plano: encontrados y hosts buscados.
-    BraveIcons { found: HashMap<String, Vec<u8>>, tried: HashSet<String> },
+    /// Íconos leídos de otros navegadores en segundo plano: encontrados y hosts buscados.
+    ImportedIcons { found: HashMap<String, Vec<u8>>, tried: HashSet<String> },
     /// Fin de ClearBrowsingData del perfil de WebView2.
     Cleared(Result<(), String>),
     /// Cambió el zoom de una pestaña (Ctrl+rueda, Ctrl+±, o lo fijó el navegador).
@@ -502,7 +502,7 @@ fn main() {
     }
     // Solo se crea la vista de la pestaña activa; el resto queda suspendida hasta abrirla.
     app.apply_theme(); // fondo oscuro/claro de la ventana desde el arranque
-    // Marcadores y pestañas sin ícono: se buscan en Brave en un hilo aparte (no frena el arranque).
+    // Marcadores y pestañas sin ícono: se buscan en los otros navegadores en un hilo aparte (no frena el arranque).
     let missing: HashSet<String> = app
         .bookmarks
         .iter()
@@ -514,8 +514,13 @@ fn main() {
     if !missing.is_empty() && !private {
         let p = app.proxy.clone();
         std::thread::spawn(move || {
-            let found = import::Brave::locate().and_then(|b| b.favicons(&missing)).unwrap_or_default();
-            let _ = p.send_event(UserEvent::BraveIcons { found, tried: missing });
+            let mut found = HashMap::new();
+            for s in import::installed() {
+                let left: HashSet<String> = missing.iter().filter(|h| !found.contains_key(*h)).cloned().collect();
+                if left.is_empty() { break }
+                found.extend(import::Browser::locate(s.id).and_then(|b| b.favicons(&left)).unwrap_or_default());
+            }
+            let _ = p.send_event(UserEvent::ImportedIcons { found, tried: missing });
         });
     }
     let first = first.min(app.w.tabs.len() - 1);
@@ -1791,7 +1796,7 @@ impl App {
             }
             UserEvent::Dl(tab, e) => self.on_download(tab, e),
             UserEvent::DlPoll => self.poll_downloads(),
-            UserEvent::BraveIcons { found, tried } => {
+            UserEvent::ImportedIcons { found, tried } => {
                 for h in &tried {
                     match found.get(h) {
                         Some(png) => {
@@ -2382,13 +2387,14 @@ impl App {
                 self.render();
             }
 
-            // --- importar desde Brave ---
+            // --- importar desde otro navegador ---
             "import" => {
                 let what = take_str(&mut v, "what");
+                let from = take_str(&mut v, "from");
                 let master = Zeroizing::new(take_str(&mut v, "pw"));
                 let kinds: &[&str] = if what == "all" { &["bookmarks", "tabs", "history", "passwords"] } else { &[what.as_str()] };
                 for k in kinds {
-                    let r = self.import_from_brave(k, &master);
+                    let r = self.import_from(&from, k, &master);
                     let payload = json!({ "kind": k, "ok": r.is_ok(), "msg": r.unwrap_or_else(|e| e) });
                     self.ui_call(&format!("ui.importResult({payload})"));
                 }
@@ -2586,16 +2592,17 @@ impl App {
         }
     }
 
-    /// Importa una categoría desde Brave. Devuelve el mensaje para mostrar.
-    fn import_from_brave(&mut self, kind: &str, master: &str) -> Result<String, String> {
+    /// Importa una categoría desde el navegador `from` (id de `import::SOURCES`). Devuelve el mensaje para mostrar.
+    fn import_from(&mut self, from: &str, kind: &str, master: &str) -> Result<String, String> {
         if kind == "passwords-csv" {
-            return self.import_password_csv(master);
+            return self.import_password_csv(from, master);
         }
-        let brave = import::Brave::locate()?;
+        let browser = import::Browser::locate(from)?;
+        let name = browser.source.name;
         match kind {
             "bookmarks" => {
                 let mut added = 0;
-                for b in brave.bookmarks()? {
+                for b in browser.bookmarks()? {
                     if !self.bookmarks.iter().any(|x| x.url == b.url) {
                         self.bookmarks.push(b);
                         added += 1;
@@ -2603,11 +2610,11 @@ impl App {
                 }
                 store::save(&self.paths.bookmarks, &self.bookmarks);
                 let urls: Vec<String> = self.bookmarks.iter().map(|b| b.url.clone()).collect();
-                let icons = self.import_brave_icons(&brave, &urls);
+                let icons = self.import_icons(&browser, &urls);
                 Ok(format!("{added} marcadores nuevos, {icons} íconos"))
             }
             "tabs" => {
-                let t = brave.tabs()?;
+                let t = browser.tabs()?;
                 let open: HashSet<String> = self.w.tabs.iter().map(|t| t.live_url()).collect();
                 let mut added = 0;
                 for st in t.tabs.iter().filter(|st| !open.contains(&st.url)) {
@@ -2623,12 +2630,12 @@ impl App {
                 }
                 self.save_session();
                 let urls: Vec<String> = self.w.tabs.iter().map(|t| t.url.clone()).collect();
-                self.import_brave_icons(&brave, &urls);
-                let note = if t.stale { " (de la sesión anterior: Brave está abierto)" } else { "" };
+                self.import_icons(&browser, &urls);
+                let note = if t.stale { format!(" (de la sesión anterior: {name} está abierto)") } else { String::new() };
                 Ok(format!("{added} pestañas abiertas{note}"))
             }
             "history" => {
-                let items = brave.history(history::MAX_ITEMS)?;
+                let items = browser.history(history::MAX_ITEMS)?;
                 let n = self.history.import(items.into_iter().map(|h| history::Visit {
                     url: h.url,
                     title: h.title,
@@ -2639,10 +2646,10 @@ impl App {
                 Ok(format!("{n} páginas nuevas en el historial"))
             }
             "passwords" => {
-                let p = brave.passwords()?;
+                let p = browser.passwords()?;
                 if p.logins.is_empty() && p.locked > 0 {
                     return Err(format!(
-                        "Brave protege sus {} contraseñas con cifrado propio (v20): usa «Contraseñas desde CSV»",
+                        "{name} protege sus {} contraseñas con cifrado propio (v20): usa «Contraseñas desde CSV»",
                         p.locked
                     ));
                 }
@@ -2653,9 +2660,9 @@ impl App {
                 let mut msg = format!("{added} contraseñas nuevas, {updated} actualizadas");
                 if p.locked > 0 {
                     msg.push_str(&format!(
-                        ". {} están protegidas por Brave y no se pueden leer desde fuera: expórtalas desde \
-                         brave://password-manager/settings (Exportar contraseñas) a Descargas y usa «Importar CSV»",
-                        p.locked
+                        ". {} están protegidas por {name} y no se pueden leer desde fuera: expórtalas desde \
+                         {} (Exportar contraseñas) a Descargas y usa «Contraseñas desde CSV»",
+                        p.locked, browser.source.passwords_page
                     ));
                 }
                 Ok(msg)
@@ -2664,21 +2671,22 @@ impl App {
         }
     }
 
-    /// Trae de Brave los íconos que falten para estas URLs. Devuelve cuántos se agregaron.
-    fn import_brave_icons(&mut self, brave: &import::Brave, urls: &[String]) -> usize {
+    /// Trae del otro navegador los íconos que falten para estas URLs. Devuelve cuántos se agregaron.
+    fn import_icons(&mut self, browser: &import::Browser, urls: &[String]) -> usize {
         let hosts: HashSet<String> = urls.iter().filter(|u| !self.favicons.has(u)).filter_map(|u| favicons::key(u)).collect();
         if hosts.is_empty() {
             return 0;
         }
-        let Ok(found) = brave.favicons(&hosts) else { return 0 };
+        let Ok(found) = browser.favicons(&hosts) else { return 0 };
         let n = found.iter().filter(|(h, png)| self.favicons.set(&format!("https://{h}/"), png)).count();
         self.favicons.flush();
         n
     }
 
-    fn import_password_csv(&mut self, master: &str) -> Result<String, String> {
+    fn import_password_csv(&mut self, from: &str, master: &str) -> Result<String, String> {
         let path = import::find_password_csv(&self.dl_hook.dir.borrow()).ok_or_else(|| {
-            format!("No hay un CSV de contraseñas en {}. Expórtalo desde brave://password-manager/settings", self.dl_hook.dir.borrow().display())
+            let page = import::SOURCES.iter().find(|s| s.id == from).map_or("el otro navegador", |s| s.passwords_page);
+            format!("No hay un CSV de contraseñas en {}. Expórtalo desde {page}", self.dl_hook.dir.borrow().display())
         })?;
         self.ensure_vault(master)?;
         let logins = import::read_password_csv(&path)?;
@@ -2823,6 +2831,7 @@ impl App {
             "settings": self.settings,
             "maximized": self.w.maximized,
             "engines": engines,
+            "browsers": import::installed().iter().map(|s| json!({ "id": s.id, "name": s.name, "page": s.passwords_page })).collect::<Vec<_>>(),
             "private": self.private,
             "zoom": tab.zoom,
             "neverSave": self.never_save,

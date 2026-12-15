@@ -170,7 +170,7 @@
     },
 
     unlock(s) {
-      const a = pw(s.create ? 'Contraseña maestra (mínimo 8)' : 'Contraseña maestra', go);
+      const a = pw(s.create ? 'Contraseña maestra (8 a 16 caracteres)' : 'Contraseña maestra', go);
       const b = s.create ? pw('Repítela', go) : null;
       function go() {
         if (b && a.value !== b.value) return showErr('Las contraseñas no coinciden');
@@ -187,7 +187,7 @@
 
     save(s) {
       const needs = s.vault !== 'unlocked';
-      const a = needs ? pw(s.vault === 'none' ? 'Crea una contraseña maestra (mínimo 8)' : 'Contraseña maestra', go) : null;
+      const a = needs ? pw(s.vault === 'none' ? 'Crea una contraseña maestra (8 a 16 caracteres)' : 'Contraseña maestra', go) : null;
       const b = s.vault === 'none' ? pw('Repítela', go) : null;
       function go() {
         if (b && a.value !== b.value) return showErr('Las contraseñas no coinciden');
@@ -322,7 +322,7 @@
         item('Descargas', 'Ctrl+J', { t: 'open-panel', name: 'downloads' }),
         item('Marcadores', '', { t: 'open-panel', name: 'bookmarks' }),
         el('hr'),
-        item('Importar desde Brave', '', { t: 'open-panel', name: 'import' }),
+        item('Importar desde otro navegador', '', { t: 'open-panel', name: 'import' }),
         item('Configuración', '', { t: 'open-panel', name: 'settings' }),
         s.vault === 'unlocked' ? item('Bloquear bóveda', '', { t: 'vault-lock' }) : null)];
     },
