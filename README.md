@@ -1,8 +1,53 @@
+<div align="center">
+
+<img src="assets/logo.png" alt="Duckint, un pato abrazando el mundo" width="220">
+
 # Duckint
 
-Navegador liviano en Rust (tao + wry) sobre WebView2, el motor web nativo de Windows.
+**Un navegador liviano para Windows, hecho en Rust.**
+Pocas pestañas pesando poco, contraseñas guardadas en serio y anuncios fuera.
 
-## Compilar y ejecutar
+[![Último release](https://img.shields.io/github/v/release/patfloresa/Duckint?display_name=release&label=versi%C3%B3n&color=f7a23b)](https://github.com/patfloresa/Duckint/releases/latest)
+[![Compilación](https://img.shields.io/github/actions/workflow/status/patfloresa/Duckint/release.yml?branch=main&label=compilaci%C3%B3n)](https://github.com/patfloresa/Duckint/actions/workflows/release.yml)
+![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-6a9cf2)
+![Rust](https://img.shields.io/badge/hecho%20con-Rust-b7410e)
+
+[**⬇ Descargar Duckint.exe**](https://github.com/patfloresa/Duckint/releases/latest/download/Duckint.exe)
+
+</div>
+
+---
+
+## 🦆 Por qué Duckint
+
+- **Liviano de verdad.** Todas las pestañas comparten un solo motor (WebView2, el de Edge que ya trae Windows). Las que no usas se duermen solas y despiertan donde las dejaste, con el scroll y el minuto del video.
+- **Tus contraseñas, bajo llave.** Bóveda propia cifrada con Argon2id + AES-256-GCM + DPAPI. Solo rellena si el sitio coincide exactamente con el guardado.
+- **Sin anuncios ni rastreo.** Bloqueador con el motor de Brave y las listas EasyList + EasyPrivacy, y limpieza de parámetros de rastreo en los enlaces.
+- **Se actualiza solo.** Cada cambio que llega a `main` se compila y publica; Duckint lo baja en segundo plano y basta con reiniciarlo.
+- **Llegar y usar.** Importa marcadores, pestañas, historial y contraseñas desde Brave, Edge, Chrome, Vivaldi u Opera.
+
+## 📥 Instalar
+
+1. Descarga [`Duckint.exe`](https://github.com/patfloresa/Duckint/releases/latest/download/Duckint.exe).
+2. Déjalo en `%LOCALAPPDATA%\Programs\Duckint\` y ábrelo. Desde esa carpeta se actualiza solo.
+3. Para usarlo como navegador predeterminado: `⋮ → Configuración → Registrar Duckint como navegador`.
+
+> Windows 11 ya trae WebView2. En Windows 10, si no lo tienes, se instala desde
+> [la página de Microsoft](https://developer.microsoft.com/microsoft-edge/webview2/).
+
+## 🔄 Cómo se actualiza
+
+```text
+push a main ──► GitHub Actions compila ──► release build-<hora del commit> con Duckint.exe
+                                                  │
+Duckint (al abrir y cada 6 h) ◄───────────────────┘
+   └─ si el release es más nuevo: baja el exe, lo cambia por el instalado y avisa
+      ──► al reiniciar ya corre la versión nueva (y refresca su ícono en el menú Inicio)
+```
+
+Solo se actualiza la copia de `%LOCALAPPDATA%\Programs\Duckint`; un exe compilado a mano en `target\release` no se toca.
+
+## 🛠️ Compilar
 
 Requiere Rust (toolchain MSVC) y Visual Studio Build Tools con la carga de trabajo C++.
 
@@ -11,19 +56,17 @@ cargo build --release
 .\target\release\Duckint.exe
 ```
 
-Para instalarlo (compila, copia a `%LOCALAPPDATA%\Programs\Duckint`, lo registra como navegador
+Para instalar lo que compilaste (copia a `%LOCALAPPDATA%\Programs\Duckint`, lo registra como navegador
 en HKCU y reapunta los accesos directos):
 
 ```powershell
 .\tools\instalar.ps1            # -SinBuild para instalar el exe ya compilado
 ```
 
-Después se elige como predeterminado en Configuración → Aplicaciones predeterminadas → Duckint.
-
-Para compartirlo, `.\tools\empaquetar.ps1` genera `target\instalador\Duckint-<versión>-instalador.exe` (por usuario, sin
+Para generar un instalador, `.\tools\empaquetar.ps1` genera `target\instalador\Duckint-<versión>-instalador.exe` (por usuario, sin
 administrador; necesita Inno Setup 6 y signtool). Sin `-Huella` firma con un certificado autofirmado, así que SmartScreen avisa en otros PCs.
 
-## Qué hace
+## 📋 Qué hace
 
 | Función | Detalle |
 |---|---|
@@ -42,11 +85,11 @@ administrador; necesita Inno Setup 6 y signtool). Sin `-Huella` firma con un cer
 
 Atajos: `Ctrl+T`, `Ctrl+W`, `Ctrl+Mayús+T` (reabrir la última pestaña cerrada), `Ctrl+L`, `Ctrl+F`, `Ctrl+H` (historial), `Ctrl+J` (descargas), `Ctrl+Mayús+N`, `F5`, `Alt+←/→`; clic medio en una pestaña la cierra. Ventana sin marco: se arrastra desde la zona de pestañas, doble clic maximiza. Las pestañas se reordenan arrastrándolas.
 
-## Ajustes
+## ⚙️ Ajustes
 
 Desde `⋮ → Configuración`: buscador, tema, color de acento, minutos de suspensión y de bloqueo, bloqueo de anuncios y registro como navegador (`settings.json`). Pendientes y próximos pasos en `PLAN.md`.
 
-## Diagnóstico (trace)
+## 🔍 Diagnóstico (trace)
 
 Para investigar lentitud o fallos: crea el archivo vacío `%LOCALAPPDATA%\Navegador\trace.on` y reinicia Duckint
 (o lánzalo con la variable `DUCKINT_TRACE=<ruta del archivo>`). Queda registrando en `%LOCALAPPDATA%\Navegador\trace.txt`,
@@ -55,7 +98,7 @@ navegaciones fallidas (con el motivo), procesos de WebView2 caídos, descargas, 
 la interfaz y cada ~5 min un resumen de pestañas y RAM libre. De los mensajes de la barra y las páginas solo se anota
 el tipo, nunca el contenido. Pasados 20 MB, el anterior queda como `trace-viejo.txt`. Para apagarlo, borra `trace.on`.
 
-## Límites conocidos
+## ⚠️ Límites conocidos
 
 - Si olvidas la contraseña maestra, la bóveda no se recupera (borra `vault.bin` para empezar de nuevo).
 - La memoria de una página pesada (Teams, Gmail) la decide la página; el ahorro viene de compartir el motor y suspender pestañas.

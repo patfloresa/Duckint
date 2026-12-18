@@ -1,0 +1,54 @@
+# Cada push a main compila Duckint y publica un release con el exe. Las copias instaladas lo
+# detectan solas (src/update.rs): bajan el exe nuevo y lo usan desde el próximo inicio.
+# La etiqueta build-<hora del commit> es lo que compara el actualizador.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**', 'LICENSE']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      # Igual que tools/empaquetar.ps1: sin depender de VCRUNTIME140.dll, que falta en un Windows limpio.
+      RUSTFLAGS: -Ctarget-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Compilar
+        run: cargo build --release --locked
+
+      - name: Pruebas del actualizador
+        run: cargo test --release --locked update::
+
+      - name: Publicar release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ct=$(git log -1 --format=%ct)
+          sha=$(git rev-parse --short HEAD)
+          fecha=$(date -u -d "@$ct" '+%Y-%m-%d %H:%M UTC')
+          tag="build-$ct"
+          if gh release view "$tag" >/dev/null 2>&1; then echo "$tag ya existe"; exit 0; fi
+          git log -1 --format='%s%n%n%b' > notas.txt
+          printf '\nCommit %s\n' "$(git rev-parse HEAD)" >> notas.txt
+          gh release create "$tag" target/release/Duckint.exe \
+            --target "$(git rev-parse HEAD)" \
+            --title "Duckint $fecha ($sha)" \
+            --notes-file notas.txt \
+            --latest

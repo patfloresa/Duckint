@@ -65,6 +65,50 @@ pub fn register() -> Result<(), String> {
     Ok(())
 }
 
+
+/// Si el ícono incrustado cambió desde la última vez que se abrió Duckint (otra compilación), le pide
+/// a Windows refrescar su caché y vuelve a escribir los accesos directos para que el menú Inicio, el
+/// escritorio y la barra de tareas muestren el ícono nuevo. Solo cuesta algo cuando de verdad cambió.
+pub fn refresh_icon_if_changed(dir: &std::path::Path) {
+    let stamp = dir.join("icono.txt");
+    let hash = env!("DUCKINT_ICON_HASH");
+    if std::fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == hash) {
+        return;
+    }
+    let stamp = stamp.to_path_buf();
+    std::thread::spawn(move || {
+        refresh_icon_cache();
+        let _ = std::fs::create_dir_all(stamp.parent().unwrap_or(&stamp));
+        let _ = std::fs::write(&stamp, hash);
+    });
+}
+
+fn refresh_icon_cache() {
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_FLUSH, SHCNF_IDLIST, SHCNF_PATHW};
+
+    // Accesos directos que creó el instalador. Reescribirlos (borrar y crear) hace que el menú Inicio
+    // los vuelva a leer: con solo avisar del cambio, a veces sigue mostrando el ícono guardado.
+    let mut links = Vec::new();
+    if let Some(d) = dirs::desktop_dir() {
+        links.push(d.join("Duckint.lnk"));
+    }
+    if let Some(d) = dirs::data_dir() {
+        links.push(d.join(r"Microsoft\Windows\Start Menu\Programs\Duckint.lnk"));
+        links.push(d.join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\Duckint.lnk"));
+    }
+    for l in links {
+        let Ok(bytes) = std::fs::read(&l) else { continue };
+        if std::fs::remove_file(&l).is_ok() && std::fs::write(&l, &bytes).is_ok() {
+            let p = HSTRING::from(l.as_os_str());
+            unsafe { SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSH, Some(p.as_ptr() as *const _), None) };
+        }
+    }
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, None, None) };
+    let ie4 = std::path::Path::new(&std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into())).join(r"System32\ie4uinit.exe");
+    let _ = std::process::Command::new(ie4).arg("-show").creation_flags(0x0800_0000).status(); // CREATE_NO_WINDOW
+}
+
 /// Argumento de la línea de comandos → URL para abrir (una ruta de archivo pasa a file:///).
 pub fn arg_to_url(arg: &str) -> Option<String> {
     let a = arg.trim().trim_matches('"');

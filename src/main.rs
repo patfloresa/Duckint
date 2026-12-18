@@ -15,6 +15,7 @@ mod history;
 mod import;
 mod instance;
 mod store;
+mod update;
 mod vault;
 
 use downloads::{DlEvent, Download};
@@ -75,6 +76,8 @@ enum UserEvent {
     FullScreen { tab: u64, on: bool },
     /// URLs que llegan de otra ejecución de Duckint (p. ej. enlace abierto desde otra aplicación).
     External(Vec<String>),
+    /// Quedó instalada una versión nueva de Duckint (corre desde el próximo inicio): texto del aviso.
+    Updated(String),
     /// Terminó la descarga de las listas de bloqueo.
     AdblockLists(Result<(), String>),
     /// Motor de bloqueo armado en otro hilo (serializado).
@@ -384,6 +387,9 @@ fn main() {
     if !private && instance::forward(&local, &open_urls) {
         return;
     }
+    if !private {
+        defaults::refresh_icon_if_changed(&local_main);
+    }
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -391,6 +397,10 @@ fn main() {
         let p = proxy.clone();
         instance::listen(&local, move |urls| {
             let _ = p.send_event(UserEvent::External(urls));
+        });
+        let p = proxy.clone();
+        update::start(move |msg| {
+            let _ = p.send_event(UserEvent::Updated(msg));
         });
     }
 
@@ -1778,6 +1788,11 @@ impl App {
             UserEvent::Zoom { tab, factor } => self.on_zoom(tab, factor),
             UserEvent::FullScreen { tab, on } => self.on_fullscreen(tab, on),
             UserEvent::External(urls) => self.on_external(urls),
+            UserEvent::Updated(text) => {
+                if !self.w.panel && self.w.popup.kind.is_none() {
+                    self.show_popup(PopKind::Download, json!({ "mode": "info", "text": text }), false, None);
+                }
+            }
             UserEvent::AdblockLists(r) => match r {
                 Ok(()) => self.build_adblock(),
                 Err(e) if self.adblock.borrow().is_none() => {

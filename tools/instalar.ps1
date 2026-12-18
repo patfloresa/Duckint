@@ -61,5 +61,10 @@ foreach ($l in $links) {
     $s.TargetPath = $exe; $s.WorkingDirectory = $destDir; $s.IconLocation = "$exe,0"
     $s.Save()
 }
+# Windows guarda en caché el ícono del exe: sin esto, los accesos directos (sobre todo el del menú Inicio)
+# siguen mostrando el ícono viejo después de cambiar assets/duckint.ico.
+Add-Type -Namespace Duckint -Name Shell -MemberDefinition '[DllImport("shell32.dll")] public static extern void SHChangeNotify(int e, uint f, System.IntPtr a, System.IntPtr b);'
+[Duckint.Shell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)  # SHCNE_ASSOCCHANGED
+& "$env:SystemRoot\System32\ie4uinit.exe" -show
 Write-Host "Duckint instalado en $exe"
 if (Get-Process Duckint -ErrorAction SilentlyContinue) { Write-Host 'Duckint está abierto: ciérralo y ábrelo para usar la versión nueva.' }
