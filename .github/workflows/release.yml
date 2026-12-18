@@ -33,7 +33,7 @@ jobs:
         run: cargo build --release --locked
 
       - name: Pruebas del actualizador
-        run: cargo test --release --locked update::
+        run: cargo test --release --locked "update::"
 
       - name: Publicar release
         shell: bash
