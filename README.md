@@ -11,6 +11,7 @@ Pocas pestañas pesando poco, contraseñas guardadas en serio y anuncios fuera.
 [![Compilación](https://img.shields.io/github/actions/workflow/status/patfloresa/Duckint/release.yml?branch=main&label=compilaci%C3%B3n)](https://github.com/patfloresa/Duckint/actions/workflows/release.yml)
 ![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-6a9cf2)
 ![Rust](https://img.shields.io/badge/hecho%20con-Rust-b7410e)
+[![Licencia GPL-3.0](https://img.shields.io/badge/licencia-GPL--3.0-5fb85f)](LICENSE)
 
 [**⬇ Descargar Duckint.exe**](https://github.com/patfloresa/Duckint/releases/latest/download/Duckint.exe)
 
@@ -105,3 +106,11 @@ el tipo, nunca el contenido. Pasados 20 MB, el anterior queda como `trace-viejo.
 - Sin extensiones: WebView2 carga extensiones, pero no aplica `declarativeNetRequest` (probado con uBlock Origin Lite), por eso el bloqueo de anuncios es propio.
 - En páginas `file://` no funcionan la burbuja de contraseñas, `Ctrl+F` ni los atajos: wry descarta los mensajes de esas páginas.
 - Los popups con tamaño (logins OAuth) se abren en ventana aparte de WebView2; el resto de `target=_blank` se abre en pestaña.
+
+## 🤝 Colaborar y licencia
+
+Duckint es software libre bajo la [GNU GPL v3](LICENSE) (o, a tu elección, cualquier versión posterior).
+Puedes usarlo, estudiarlo, hacer un fork, modificarlo y compartirlo. Si repartes una versión modificada,
+también tiene que ser libre: con su código publicado y bajo la misma licencia.
+
+¿Una idea o un error? Abre un [issue](https://github.com/patfloresa/Duckint/issues) o manda un pull request: toda ayuda es bienvenida. 🦆
