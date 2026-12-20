@@ -1,0 +1,26 @@
+/* pestañas flotantes: redondeadas en las cuatro esquinas y separadas del borde, no pegadas a la barra */
+#tabs { height: 34px; display: flex; align-items: center; gap: 4px; padding: 0 6px; background: var(--bar); overflow-x: auto; scrollbar-width: none; }
+.tab { flex: 0 1 200px; min-width: 70px; height: 26px; display: flex; align-items: center; gap: 6px; padding: 0 6px 0 10px;
+  background: var(--tab); border-radius: 8px; cursor: default; }
+.tab.active { background: var(--tab-active); }
+/* pestaña nueva: crece de ancho desde cero (las demás se acomodan de a poco), sin saltos */
+.tab.enter { animation: tabin .2s ease-out both; }
+@keyframes tabin { from { flex-basis: 0; min-width: 0; padding-left: 0; padding-right: 0; opacity: 0; } }
+.tab.pinned { flex: 0 0 auto; min-width: 0; }
+.tab.dragging, .tab.settling { position: relative; z-index: 2; box-shadow: 0 2px 10px rgba(0,0,0,.28); pointer-events: none; }
+/* fuera de la barra: al soltar se va a una ventana nueva */
+.tab.tearing { opacity: .45; }
+/* acá entraría la pestaña que se arrastra desde otra ventana */
+.dockhere { box-shadow: -3px 0 0 var(--accent); }
+.tab.shifting { transition: transform .15s ease; }
+.tab.settling { transition: transform .13s ease-out; }
+body.tabdrag, body.tabdrag * { cursor: grabbing !important; }
+.fav { width: 16px; height: 16px; flex: none; border-radius: 3px; object-fit: contain; }
+.fav.l { display: inline-grid; place-items: center; font-size: 10px; font-weight: 600; background: var(--tab); color: var(--muted); }
+.tab.suspended .fav { opacity: .6; }
+.tab .t { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.tab.suspended .t { color: var(--muted); font-style: italic; }
+.tab .x { width: 20px; height: 20px; line-height: 18px; font-size: 14px; padding: 0; }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); flex: none; animation: pulse 1s infinite alternate; }
+@keyframes pulse { from { opacity: .3 } to { opacity: 1 } }
+#newtab { height: 26px; width: 28px; font-size: 18px; flex: none; }

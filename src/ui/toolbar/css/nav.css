@@ -1,0 +1,8 @@
+#nav { height: 40px; display: flex; align-items: center; gap: 4px; padding: 0 8px; background: var(--tab-active); }
+#nav > button { height: 30px; min-width: 30px; font-size: 16px; padding: 0 6px; position: relative; }
+#addr { flex: 1; min-width: 0; height: 30px; border-radius: 15px; padding: 0 104px 0 14px; }
+#key.has { color: var(--accent); font-weight: 600; }
+#star.on { color: var(--star); }
+#dl .badge { position: absolute; top: 1px; right: 0; min-width: 15px; height: 15px; padding: 0 3px; border-radius: 8px;
+  background: var(--accent); color: var(--accent-fg); font-size: 10px; line-height: 15px; display: none; }
+#dl.busy .badge { display: block; }

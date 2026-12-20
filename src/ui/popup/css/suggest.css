@@ -1,0 +1,7 @@
+/* sugerencias */
+.sug { padding: 4px 0; }
+.sug .it { display: flex; align-items: center; gap: 10px; height: 34px; padding: 0 12px; cursor: default; }
+.sug .it.sel, .sug .it:hover { background: var(--sel); }
+.sug .ic { width: 18px; text-align: center; color: var(--muted); flex: none; }
+.sug .tt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sug .uu { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 60px; }

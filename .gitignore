@@ -1,0 +1,3 @@
+/target
+# Claves de firma: nunca al repo
+*.pfx

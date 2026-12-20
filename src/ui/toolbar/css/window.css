@@ -1,0 +1,14 @@
+/* barra de título propia: las pestañas arrastran la ventana */
+#top { height: 34px; display: flex; background: var(--bar); }
+#top #tabs { flex: 1; min-width: 0; }
+.drag { flex: 1 0 40px; align-self: stretch; }
+/* botones de ventana: círculos chicos, ícono fino */
+#winctl { display: flex; flex: none; align-items: center; gap: 6px; padding: 0 10px 0 6px; }
+#winctl button { width: 26px; height: 26px; padding: 0; border-radius: 50%; display: grid; place-items: center;
+  font: 9px "Segoe Fluent Icons", "Segoe MDL2 Assets", "Segoe UI Symbol", sans-serif;
+  background: color-mix(in srgb, currentColor 8%, transparent); transition: background .15s, color .15s; }
+#winctl button:hover { background: color-mix(in srgb, currentColor 18%, transparent); }
+#winctl #wclose:hover { background: #e5484d; color: #fff; }
+#priv { flex: none; align-self: center; margin: 0 8px; padding: 3px 10px; border-radius: 12px; font-size: 12px; font-weight: 600;
+  background: #4c1d95; color: #ede9fe; }
+#priv[hidden] { display: none; }

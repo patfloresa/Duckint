@@ -1,0 +1,7 @@
+/* menú ⋮ */
+.menu { display: flex; flex-direction: column; padding: 4px; }
+.mi { display: flex; justify-content: space-between; gap: 16px; text-align: left; font: inherit; color: var(--fg);
+  background: none; border: 0; border-radius: 6px; padding: 8px 12px; cursor: pointer; }
+.mi:hover { background: var(--hover); }
+.mi .hint { color: var(--muted); font-size: 12px; }
+.menu hr { border: 0; border-top: 1px solid var(--border); margin: 4px 0; width: 100%; }

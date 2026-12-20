@@ -1,0 +1,5 @@
+/* buscar en la página */
+.find { display: flex; align-items: center; gap: 4px; padding: 6px 6px 6px 8px; }
+.find .fq { flex: 1; margin: 0; }
+.find .count { color: var(--muted); font-size: 12px; white-space: nowrap; min-width: 62px; text-align: right; }
+.find .count.none { color: var(--danger); }

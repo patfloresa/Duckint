@@ -1,0 +1,13 @@
+#bmbar { height: 28px; display: flex; align-items: center; gap: 2px; padding: 0 8px; background: var(--tab-active);
+  border-bottom: 1px solid var(--border); overflow: hidden; }
+#bmbar button { display: inline-flex; align-items: center; gap: 6px; max-width: 170px; padding: 2px 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
+#bmbar .empty { color: var(--muted); font-size: 12px; }
+/* carpetas: fondo tintado con el acento y ▾, para distinguirlas de un marcador */
+#bmbar button.fold { font-weight: 600; border-radius: 6px; background: color-mix(in srgb, var(--accent) 12%, transparent); }
+#bmbar button.fold:hover { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+#bmbar .fold .ficon { font-size: 13px; line-height: 1; }
+#bmbar .fold .fname { overflow: hidden; text-overflow: ellipsis; }
+#bmbar .fold .fcaret { font-size: 10px; opacity: .7; }
+#bmbar .bmsep { flex: none; width: 1px; height: 16px; margin: 0 4px; background: var(--border); }
+#bmbar button.addfold { margin-left: auto; flex: none; color: var(--muted); }
+#bmbar button.addfold:hover { color: var(--fg); }

@@ -1,0 +1,62 @@
+# Cada push a main compila Duckint y deja un release en borrador con el exe. Se firma y publica a mano con
+# tools\firmar-release.ps1 (la clave no está en GitHub); recién ahí las copias instaladas lo detectan
+# (src/update.rs), revisan la firma y lo usan desde el próximo inicio.
+# Las acciones van fijadas a un SHA: una etiqueta como v7 la puede mover quien controle ese repo.
+# La etiqueta build-<hora del commit> es lo que compara el actualizador.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**', 'LICENSE']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      # Igual que tools/empaquetar.ps1: sin depender de VCRUNTIME140.dll, que falta en un Windows limpio.
+      RUSTFLAGS: -Ctarget-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Compilar
+        run: cargo build --release --locked
+
+      - name: Pruebas del actualizador
+        run: cargo test --release --locked "update::"
+
+      - name: Dejar release en borrador
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ct=$(git log -1 --format=%ct)
+          sha=$(git rev-parse --short HEAD)
+          fecha=$(date -u -d "@$ct" '+%Y-%m-%d %H:%M UTC')
+          tag="build-$ct"
+          # «1.0.0» de Cargo.toml se muestra como v1.0
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1 | sed 's/\.0$//')
+          if gh release view "$tag" >/dev/null 2>&1; then echo "$tag ya existe"; exit 0; fi
+          git log -1 --format='%s%n%n%b' > notas.txt
+          printf '\nCommit %s\n' "$(git rev-parse HEAD)" >> notas.txt
+          gh release create "$tag" target/release/Duckint.exe \
+            --target "$(git rev-parse HEAD)" \
+            --title "Duckint v$version · $fecha ($sha)" \
+            --notes-file notas.txt \
+            --draft

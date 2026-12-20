@@ -1,0 +1,4 @@
+.grip { position: fixed; top: 0; height: 4px; z-index: 10; }
+#grip-n { left: 8px; right: 8px; cursor: ns-resize; }
+#grip-nw { left: 0; width: 8px; cursor: nwse-resize; }
+#grip-ne { right: 0; width: 8px; cursor: nesw-resize; }

@@ -1,0 +1,14 @@
+/* carpetas de marcadores */
+select { width: 100%; font: inherit; color: var(--fg); background: var(--input); border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; outline: none; }
+select:focus { border-color: var(--accent); }
+.fl { display: block; margin-top: 10px; }
+.fl span { display: block; color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+.fit { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 8px; cursor: pointer; }
+.fit:hover { background: var(--hover); }
+.fit .ft { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fit .ed { visibility: hidden; font-size: 14px; }
+.fit:hover .ed { visibility: visible; }
+.fav { width: 16px; height: 16px; flex: none; border-radius: 3px; }
+.fav.l { display: grid; place-items: center; font-size: 10px; font-weight: 700; background: var(--sel); }
+.ffoot { display: flex; justify-content: space-between; gap: 12px; padding: 8px 14px 12px; border-top: 1px solid var(--border); }
+.link.danger { color: var(--danger); }

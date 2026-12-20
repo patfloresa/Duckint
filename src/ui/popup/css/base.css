@@ -1,0 +1,31 @@
+:root { --bg: #ffffff; --sel: #dbe7fd; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #26292e; --sel: #2c3e5f; }
+}
+html, body { margin: 0; background: var(--bg); color: var(--fg); overflow: hidden;
+  font: 13px/1.35 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif; }
+#root { border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+.card { padding: 14px 16px 14px; }
+.head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.head h1 { flex: 1; margin: 0; font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.x { width: 26px; height: 26px; border: 0; background: none; color: var(--muted); font-size: 18px; border-radius: 6px; cursor: pointer; }
+.x:hover { background: var(--hover); color: var(--fg); }
+p { margin: 0 0 8px; color: var(--muted); }
+b { color: var(--fg); font-weight: 600; }
+input { width: 100%; margin-top: 6px; font: inherit; color: var(--fg); background: var(--input);
+  border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; outline: none; }
+input:focus { border-color: var(--accent); }
+.actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 12px; }
+.actions .link { margin-right: auto; }
+button.btn { font: inherit; color: var(--fg); background: none; border: 1px solid var(--border); border-radius: 8px; padding: 6px 14px; cursor: pointer; }
+button.btn:hover { background: var(--hover); }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+button.primary:hover { background: var(--accent); filter: brightness(1.1); }
+.link { font: inherit; background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; }
+.err { color: var(--danger); min-height: 0; margin-top: 6px; }
+.err:empty { display: none; }
+.acc { display: flex; align-items: center; gap: 10px; padding: 8px 6px; border-radius: 8px; }
+.acc:hover { background: var(--hover); }
+.acc .who { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.avatar { width: 28px; height: 28px; border-radius: 50%; background: var(--sel); display: grid; place-items: center; font-weight: 600; flex: none; }
+.ok { color: var(--ok); font-weight: 600; }
